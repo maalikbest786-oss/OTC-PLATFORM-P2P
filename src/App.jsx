@@ -280,7 +280,7 @@ async function adjustUserBalance(userId, email, rawName, deltaAmt) {
 }
 
 export default function App() {
-  const [activeTab, setActiveTab] = useState('order_book'); // 'order_book' | 'active_trades' | 'deposits' | 'admin'
+  const [activeTab, setActiveTab] = useState('order_book');
   const [pairs, setPairs] = useState(() => {
     try {
       const saved = localStorage.getItem('px_pairs_v1');
@@ -291,11 +291,10 @@ export default function App() {
     }
   });
   const [selectedPair, setSelectedPair] = useState(() => pairs[0] || INITIAL_PAIRS[0]);
-  const [orderSide, setOrderSide] = useState('buy'); // 'buy' | 'sell'
+  const [orderSide, setOrderSide] = useState('buy');
   const [session, setSession] = useState(null);
   const [nowMs, setNowMs] = useState(() => Date.now());
 
-  // Dynamic fee settings (editable in Admin)
   const [feeUsdt, setFeeUsdt] = useState(() => {
     try {
       const saved = localStorage.getItem('px_fee_usdt_v1');
@@ -317,13 +316,11 @@ export default function App() {
     }
   });
 
-  // Admin pair & fee form inputs
   const [newPairInput, setNewPairInput] = useState('');
   const [feeInput, setFeeInput] = useState(() => String(feeUsdt));
   const [feeModeInput, setFeeModeInput] = useState(() => feeMode);
 
-  // Auth state
-  const [authMode, setAuthMode] = useState('password'); // 'password' | 'email_link'
+  const [authMode, setAuthMode] = useState('password');
   const [authEmail, setAuthEmail] = useState('');
   const [authPassword, setAuthPassword] = useState('');
   const [authMessage, setAuthMessage] = useState('');
@@ -334,7 +331,6 @@ export default function App() {
   const [confirmPassword, setConfirmPassword] = useState('');
   const [savingPassword, setSavingPassword] = useState(false);
 
-  // Balance & database state
   const [availableBalance, setAvailableBalance] = useState(0);
   const [orders, setOrders] = useState([]);
   const [allPairsOrdersCount, setAllPairsOrdersCount] = useState({});
@@ -347,7 +343,6 @@ export default function App() {
   const [loadingData, setLoadingData] = useState(true);
   const [statusBanner, setStatusBanner] = useState(null);
 
-  // KYC popup & form state
   const [kycRecord, setKycRecord] = useState(null);
   const [showKycPopup, setShowKycPopup] = useState(false);
   const [kycFullName, setKycFullName] = useState('');
@@ -357,18 +352,15 @@ export default function App() {
   const [selfieFile, setSelfieFile] = useState(null);
   const [submittingKyc, setSubmittingKyc] = useState(false);
 
-  // Order form state
   const [pricePerCoin, setPricePerCoin] = useState('');
   const [coinQuantity, setCoinQuantity] = useState('');
   const [receivingWallet, setReceivingWallet] = useState('');
   const [submittingOrder, setSubmittingOrder] = useState(false);
 
-  // Take / Partial Fill order state
   const [selectedOrderToTake, setSelectedOrderToTake] = useState(null);
   const [takeQuantity, setTakeQuantity] = useState('');
   const [takingOrder, setTakingOrder] = useState(false);
 
-  // Active trade proof & dispute per-trade state
   const [tradeHashInputs, setTradeHashInputs] = useState({});
   const [tradeProofFiles, setTradeProofFiles] = useState({});
   const [disputeBoxOpen, setDisputeBoxOpen] = useState({});
@@ -376,13 +368,11 @@ export default function App() {
   const [submittingTradeAction, setSubmittingTradeAction] = useState(null);
   const [autoCompletingIds, setAutoCompletingIds] = useState({});
 
-  // Deposit form state
   const [depositAmount, setDepositAmount] = useState('');
   const [txReference, setTxReference] = useState('');
   const [receiptFile, setReceiptFile] = useState(null);
   const [submittingDeposit, setSubmittingDeposit] = useState(false);
 
-  // Admin balance edit state
   const [balanceInputs, setBalanceInputs] = useState({});
   const [updatingAdmin, setUpdatingAdmin] = useState(false);
 
@@ -1086,21 +1076,17 @@ export default function App() {
         uploadKycImage(selfieFile, 'selfie'),
       ]);
 
-      const { error: insErr } = await supabase.from('kyc_verifications').insert([
-        {
-          id: generateUuid(),
-          user_id: session.user.id,
-          user_email: session.user.email || '',
-          full_name: kycFullName.trim(),
-          id_number: kycIdNumber.trim(),
-          front_id_url: frontUrl,
-          back_id_url: backUrl,
-          selfie_url: selfieUrl,
-          status: 'PENDING',
-        },
-      ]);
-
-      if (insErr) throw insErr;
+      await insertWithFallback('kyc_verifications', {
+        id: generateUuid(),
+        user_id: session.user.id,
+        user_email: session.user.email || '',
+        full_name: kycFullName.trim(),
+        id_number: kycIdNumber.trim(),
+        front_id_url: frontUrl,
+        back_id_url: backUrl,
+        selfie_url: selfieUrl,
+        status: 'PENDING',
+      });
 
       setFrontIdFile(null);
       setBackIdFile(null);
@@ -1127,15 +1113,10 @@ export default function App() {
     setStatusBanner(null);
 
     try {
-      const { error } = await supabase
-        .from('kyc_verifications')
-        .update({
-          status: nextStatus,
-          updated_at: new Date().toISOString(),
-        })
-        .eq('id', kycItem.id);
-
-      if (error) throw error;
+      await updateWithFallback('kyc_verifications', 'id', kycItem.id, {
+        status: nextStatus,
+        updated_at: new Date().toISOString(),
+      });
 
       setStatusBanner({
         type: 'success',
@@ -1193,31 +1174,27 @@ export default function App() {
           ? Number((price * qty + sideFees.buyerFee).toFixed(4))
           : Number(Math.max(price * qty - sideFees.sellerFee, 0).toFixed(4));
 
-      const { error } = await supabase.from('orders').insert([
-        {
-          id: generateUuid(),
-          user_id: session.user.id,
-          creator_id: session.user.id,
-          creator_name: session.user.email || '',
-          buyer_id: orderSide === 'buy' ? session.user.id : null,
-          buyer_name: orderSide === 'buy' ? session.user.email || '' : null,
-          seller_id: orderSide === 'sell' ? session.user.id : null,
-          seller_name: orderSide === 'sell' ? session.user.email || '' : null,
-          type: orderSide,
-          side: orderSide,
-          pair: selectedPair,
-          price_per_coin: price,
-          price: price,
-          coin_quantity: qty,
-          coin_amount: qty,
-          filled_quantity: 0,
-          total_usdt: computedTotal,
-          receiving_wallet: receivingWallet.trim(),
-          status: 'OPEN',
-        },
-      ]);
-
-      if (error) throw error;
+      await insertWithFallback('orders', {
+        id: generateUuid(),
+        user_id: session.user.id,
+        creator_id: session.user.id,
+        creator_name: session.user.email || '',
+        buyer_id: orderSide === 'buy' ? session.user.id : null,
+        buyer_name: orderSide === 'buy' ? session.user.email || '' : null,
+        seller_id: orderSide === 'sell' ? session.user.id : null,
+        seller_name: orderSide === 'sell' ? session.user.email || '' : null,
+        type: orderSide,
+        side: orderSide,
+        pair: selectedPair,
+        price_per_coin: price,
+        price: price,
+        coin_quantity: qty,
+        coin_amount: qty,
+        filled_quantity: 0,
+        total_usdt: computedTotal,
+        receiving_wallet: receivingWallet.trim(),
+        status: 'OPEN',
+      });
 
       setPricePerCoin('');
       setCoinQuantity('');
@@ -1332,46 +1309,37 @@ export default function App() {
       const nextSellerId =
         orderSideVal === 'sell' ? creatorId : session.user.id;
 
-      const { error: updateOrderError } = await supabase
-        .from('orders')
-        .update({
-          coin_quantity: nextQty,
-          coin_amount: nextQty,
-          filled_quantity: Number(
-            ((Number(selectedOrderToTake.filled_quantity) || 0) + requestedQty).toFixed(6)
-          ),
-          total_usdt: nextTotalUsdt,
-          status: nextStatus,
-          buyer_id: nextBuyerId,
-          seller_id: nextSellerId,
-        })
-        .eq('id', selectedOrderToTake.id);
-
-      if (updateOrderError) throw updateOrderError;
+      await updateWithFallback('orders', 'id', selectedOrderToTake.id, {
+        coin_quantity: nextQty,
+        coin_amount: nextQty,
+        filled_quantity: Number(
+          ((Number(selectedOrderToTake.filled_quantity) || 0) + requestedQty).toFixed(6)
+        ),
+        total_usdt: nextTotalUsdt,
+        status: nextStatus,
+        buyer_id: nextBuyerId,
+        seller_id: nextSellerId,
+      });
 
       const nowIso = new Date().toISOString();
-      const { error: tradeInsertError } = await supabase.from('trades').insert([
-        {
-          id: generateUuid(),
-          order_id: selectedOrderToTake.id,
-          pair: selectedOrderToTake.pair || selectedPair,
-          side: orderSideVal,
-          buyer_id: nextBuyerId,
-          seller_id: nextSellerId,
-          price_per_coin: priceVal,
-          quantity: requestedQty,
-          total_usdt: takenUsdt,
-          fee_usdt: feeUsdt,
-          fee_mode: feeMode,
-          seller_sent: false,
-          buyer_confirmed: false,
-          status: 'AWAITING_PAYMENT',
-          created_at: nowIso,
-          updated_at: nowIso,
-        },
-      ]);
-
-      if (tradeInsertError) throw tradeInsertError;
+      await insertWithFallback('trades', {
+        id: generateUuid(),
+        order_id: selectedOrderToTake.id,
+        pair: selectedOrderToTake.pair || selectedPair,
+        side: orderSideVal,
+        buyer_id: nextBuyerId,
+        seller_id: nextSellerId,
+        price_per_coin: priceVal,
+        quantity: requestedQty,
+        total_usdt: takenUsdt,
+        fee_usdt: feeUsdt,
+        fee_mode: feeMode,
+        seller_sent: false,
+        buyer_confirmed: false,
+        status: 'AWAITING_PAYMENT',
+        created_at: nowIso,
+        updated_at: nowIso,
+      });
 
       setSelectedOrderToTake(null);
       setTakeQuantity('');
