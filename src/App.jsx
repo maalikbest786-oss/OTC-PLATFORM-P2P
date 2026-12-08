@@ -1716,6 +1716,11 @@ export default function App() {
   async function handleCancelTradeWithLimit(tr) {
     if (!session?.user?.id || !isKycApproved) return;
 
+    if (tr.seller_id !== session.user.id) {
+      triggerAlert('error', 'Seller Only', 'Only the seller can cancel before transferring.');
+      return;
+    }
+
     const isAlreadyTransferred =
       Boolean(tr.seller_sent) ||
       String(tr.status || '').toUpperCase() === 'TRANSFERRED' ||
@@ -3493,8 +3498,9 @@ export default function App() {
               <div style={styles.kicker}>TRADE ACTIVITY & 2-HOUR SETTLEMENT</div>
               <h2 style={styles.sectionTitle}>Active trades</h2>
               <p style={styles.mutedText}>
-                Cancel is available only before transfer. Once seller submits Hash + Screenshot and
-                marks Transferred, cancel is locked and buyer has 2h to confirm or auto-complete.
+                Seller can cancel only before transfer. Once seller submits Hash + Screenshot and
+                marks Transferred, cancel is locked and buyer can Confirm or Raise Dispute (2h
+                auto-complete).
               </p>
             </div>
 
@@ -3542,8 +3548,12 @@ export default function App() {
                     stUpper === 'TRANSFERRED' ||
                     stUpper === 'SENT_AWAITING_BUYER';
 
-                  const canCancelBeforeTransfer =
-                    !isCompleted && !isDisputed && !isCancelled && !isAlreadyTransferred;
+                  const canSellerCancelBeforeTransfer =
+                    isSeller &&
+                    !isCompleted &&
+                    !isDisputed &&
+                    !isCancelled &&
+                    !isAlreadyTransferred;
 
                   const displayStatusLabel =
                     isCompleted || isDisputed || isCancelled
@@ -3670,7 +3680,7 @@ export default function App() {
                                 : 'Transferred (Submit Hash & Screenshot)'}
                             </button>
 
-                            {canCancelBeforeTransfer && (
+                            {canSellerCancelBeforeTransfer && (
                               <button
                                 type="button"
                                 disabled={submittingTradeAction === tr.id}
@@ -3708,19 +3718,9 @@ export default function App() {
                             </button>
                           ) : (
                             <span style={styles.mutedText}>
-                              Awaiting transfer from seller. Confirm button will appear after seller marks Transferred.
+                              Awaiting transfer from seller. Confirm button will appear after seller marks
+                              Transferred.
                             </span>
-                          )}
-
-                          {canCancelBeforeTransfer && (
-                            <button
-                              type="button"
-                              disabled={submittingTradeAction === tr.id}
-                              onClick={() => handleCancelTradeWithLimit(tr)}
-                              style={styles.rejectBtn}
-                            >
-                              Cancel Trade
-                            </button>
                           )}
                         </div>
                       )}
