@@ -1132,6 +1132,7 @@ export default function App() {
           user_id: session.user.id,
           user_email: session.user.email,
           user_name: computedUserName,
+          amount: amount,
           amount_usdt: amount,
           tx_reference: txReference.trim(),
           wallet_address: DEPOSIT_ADDRESS,
