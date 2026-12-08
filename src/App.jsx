@@ -1122,11 +1122,16 @@ export default function App() {
         proofUrl = await uploadProofWithFallback(receiptFile, filePath);
       }
 
+      const computedUserName =
+        session.user.user_metadata?.full_name ||
+        (session.user.email ? session.user.email.split('@')[0] : 'User');
+
       const { error: insertError } = await supabase.from('deposits').insert([
         {
           id: generateUuid(),
           user_id: session.user.id,
           user_email: session.user.email,
+          user_name: computedUserName,
           amount_usdt: amount,
           tx_reference: txReference.trim(),
           wallet_address: DEPOSIT_ADDRESS,
@@ -2451,7 +2456,7 @@ export default function App() {
                           {getDepositAmount(dep).toFixed(2)} USDT · {dep.status || 'PENDING'}
                         </strong>
                         <div style={styles.mutedText}>
-                          User: {dep.user_email || dep.user_id || '—'} · Ref:{' '}
+                          User: {dep.user_email || dep.user_name || dep.user_id || '—'} · Ref:{' '}
                           {dep.tx_reference || '—'}
                         </div>
                         {dep.proof_url && (
