@@ -1,63 +1,78 @@
 import React, { useEffect, useMemo, useState } from 'react';
 import { createClient } from '@supabase/supabase-js';
+
 const SUPABASE_URL = 'https://wobyttuvrgrzjyakvhkk.supabase.co';
 const SUPABASE_PUBLISHABLE_KEY = 'sb_publishable_XM7hPwvPrridh6zqFORX0g_pq0CM6U7';
 const STORAGE_BUCKET = 'deposit-proofs';
 const DEPOSIT_ADDRESS = '0xD54f0CA87eCf1bd87aF4A26551dd88fB1c130f7D';
+
 const supabase = createClient(SUPABASE_URL, SUPABASE_PUBLISHABLE_KEY);
+
 const INITIAL_PAIRS = ['SIDRA/USDT', 'USDT/PKR'];
 const FEE_RATE_SPLIT = 0.5;
 const DEFAULT_FEE_USDT = 1.0;
+
 export default function App() {
   const [activeTab, setActiveTab] = useState('order_book'); // 'order_book' | 'active_trades' | 'deposits'
   const [selectedPair, setSelectedPair] = useState(INITIAL_PAIRS[0]);
   const [session, setSession] = useState(null);
   const [authEmail, setAuthEmail] = useState('');
   const [authMessage, setAuthMessage] = useState('');
+
   // Balance & database state
   const [availableBalance, setAvailableBalance] = useState(0);
   const [orders, setOrders] = useState([]);
   const [trades, setTrades] = useState([]);
   const [loadingData, setLoadingData] = useState(true);
   const [statusBanner, setStatusBanner] = useState(null);
+
   // Order form state
   const [pricePerCoin, setPricePerCoin] = useState('');
   const [coinQuantity, setCoinQuantity] = useState('');
   const [receivingWallet, setReceivingWallet] = useState('');
   const [submittingOrder, setSubmittingOrder] = useState(false);
+
   // Deposit form state
   const [depositAmount, setDepositAmount] = useState('');
   const [txReference, setTxReference] = useState('');
   const [receiptFile, setReceiptFile] = useState(null);
   const [submittingDeposit, setSubmittingDeposit] = useState(false);
+
   const tradeTotal = useMemo(() => {
     const price = parseFloat(pricePerCoin) || 0;
     const qty = parseFloat(coinQuantity) || 0;
     return price * qty;
   }, [pricePerCoin, coinQuantity]);
+
   const buyerFee = useMemo(() => {
     return DEFAULT_FEE_USDT * FEE_RATE_SPLIT;
   }, []);
+
   useEffect(() => {
     let mounted = true;
+
     supabase.auth.getSession().then(({ data }) => {
       if (mounted) {
         setSession(data.session ?? null);
       }
     });
+
     const { data: authListener } = supabase.auth.onAuthStateChange((_event, nextSession) => {
       if (mounted) {
         setSession(nextSession ?? null);
       }
     });
+
     return () => {
       mounted = false;
       authListener?.subscription?.unsubscribe();
     };
   }, []);
+
   useEffect(() => {
     loadExchangeData();
   }, [session?.user?.id, selectedPair]);
+
   async function loadExchangeData() {
     setLoadingData(true);
     try {
@@ -66,17 +81,20 @@ export default function App() {
         .select('*')
         .eq('pair', selectedPair)
         .order('created_at', { ascending: false });
+
       if (!ordersError && Array.isArray(openOrders)) {
         setOrders(openOrders);
       } else {
         setOrders([]);
       }
+
       if (session?.user?.id) {
         const { data: userProfile } = await supabase
           .from('app_users')
           .select('*')
           .eq('id', session.user.id)
           .maybeSingle();
+
         if (userProfile) {
           const bal =
             Number(
@@ -89,11 +107,13 @@ export default function App() {
         } else {
           setAvailableBalance(0);
         }
+
         const { data: userTrades } = await supabase
           .from('orders')
           .select('*')
           .or(`user_id.eq.${session.user.id},buyer_id.eq.${session.user.id}`)
           .order('created_at', { ascending: false });
+
         if (Array.isArray(userTrades)) {
           setTrades(userTrades);
         } else {
@@ -112,26 +132,31 @@ export default function App() {
       setLoadingData(false);
     }
   }
+
   async function handleSignIn(e) {
     e.preventDefault();
     setAuthMessage('');
     if (!authEmail.trim()) return;
+
     const { error } = await supabase.auth.signInWithOtp({
       email: authEmail.trim(),
       options: {
         emailRedirectTo: window.location.origin,
       },
     });
+
     if (error) {
       setAuthMessage(error.message);
     } else {
       setAuthMessage('Sign-in link sent. Check your email inbox.');
     }
   }
+
   async function handleSignOut() {
     await supabase.auth.signOut();
     setStatusBanner(null);
   }
+
   async function handlePostOrder(e) {
     e.preventDefault();
     if (!session?.user?.id) {
@@ -141,8 +166,10 @@ export default function App() {
       });
       return;
     }
+
     const price = parseFloat(pricePerCoin);
     const qty = parseFloat(coinQuantity);
+
     if (!price || price <= 0 || !qty || qty <= 0 || !receivingWallet.trim()) {
       setStatusBanner({
         type: 'error',
@@ -150,8 +177,10 @@ export default function App() {
       });
       return;
     }
+
     setSubmittingOrder(true);
     setStatusBanner(null);
+
     try {
       const { error } = await supabase.from('orders').insert([
         {
@@ -164,7 +193,9 @@ export default function App() {
           status: 'OPEN',
         },
       ]);
+
       if (error) throw error;
+
       setPricePerCoin('');
       setCoinQuantity('');
       setReceivingWallet('');
@@ -182,6 +213,7 @@ export default function App() {
       setSubmittingOrder(false);
     }
   }
+
   async function handleCopyAddress(address) {
     try {
       await navigator.clipboard.writeText(address);
@@ -196,6 +228,7 @@ export default function App() {
       });
     }
   }
+
   async function handleSubmitDeposit(e) {
     e.preventDefault();
     if (!session?.user?.id) {
@@ -205,6 +238,7 @@ export default function App() {
       });
       return;
     }
+
     const amount = parseFloat(depositAmount);
     if (!amount || amount <= 0 || !txReference.trim()) {
       setStatusBanner({
@@ -213,25 +247,33 @@ export default function App() {
       });
       return;
     }
+
     setSubmittingDeposit(true);
     setStatusBanner(null);
+
     try {
       let proofUrl = null;
+
       if (receiptFile) {
         const ext = receiptFile.name.split('.').pop()?.toLowerCase() || 'png';
         const filePath = `${session.user.id}/${Date.now()}.${ext}`;
+
         const { error: uploadError } = await supabase.storage
           .from(STORAGE_BUCKET)
           .upload(filePath, receiptFile, {
             contentType: receiptFile.type,
             upsert: false,
           });
+
         if (uploadError) throw uploadError;
+
         const { data: publicData } = supabase.storage
           .from(STORAGE_BUCKET)
           .getPublicUrl(filePath);
+
         proofUrl = publicData?.publicUrl || null;
       }
+
       const { error: insertError } = await supabase.from('deposits').insert([
         {
           user_id: session.user.id,
@@ -243,7 +285,9 @@ export default function App() {
           status: 'PENDING',
         },
       ]);
+
       if (insertError) throw insertError;
+
       setDepositAmount('');
       setTxReference('');
       setReceiptFile(null);
@@ -261,6 +305,7 @@ export default function App() {
       setSubmittingDeposit(false);
     }
   }
+
   return (
     <div style={styles.page}>
       <div style={styles.container}>
@@ -288,6 +333,7 @@ export default function App() {
             </form>
           )}
         </div>
+
         <header style={styles.headerCard}>
           <div style={styles.brandRow}>
             <div style={styles.logoBadge}>PX</div>
@@ -295,15 +341,17 @@ export default function App() {
               <h1 style={styles.title}>P2P Direct Exchange</h1>
               <div style={styles.subtitleRow}>
                 <span style={styles.subtitle}>Peer-to-peer trading</span>
-                <span style={styles.statusDot}> Supabase Connected</span>
+                <span style={styles.statusDot}>● Supabase Connected</span>
               </div>
             </div>
           </div>
+
           <div style={styles.balanceBox}>
             <div style={styles.balanceLabel}>AVAILABLE BALANCE</div>
             <div style={styles.balanceValue}>{availableBalance.toFixed(2)} USDT</div>
           </div>
         </header>
+
         <nav style={styles.tabs}>
           <button
             type="button"
@@ -336,6 +384,7 @@ export default function App() {
             Deposits
           </button>
         </nav>
+
         {statusBanner && (
           <div
             style={{
@@ -346,6 +395,7 @@ export default function App() {
             {statusBanner.text}
           </div>
         )}
+
         {activeTab === 'order_book' && (
           <section style={styles.sectionStack}>
             <div style={styles.card}>
@@ -360,6 +410,7 @@ export default function App() {
                   <div style={styles.statNumber}>{String(orders.length).padStart(2, '0')}</div>
                 </div>
               </div>
+
               <div style={styles.pairRow}>
                 {INITIAL_PAIRS.map((pair) => (
                   <button
@@ -376,9 +427,11 @@ export default function App() {
                 ))}
               </div>
             </div>
+
             <form onSubmit={handlePostOrder} style={styles.card}>
               <div style={styles.kicker}>CREATE LISTING</div>
               <h3 style={styles.cardTitle}>Place an order</h3>
+
               <div style={styles.twoCol}>
                 <label style={styles.fieldGroup}>
                   <span style={styles.fieldLabel}>Price per coin</span>
@@ -392,6 +445,7 @@ export default function App() {
                   />
                   <span style={styles.helperText}>USDT</span>
                 </label>
+
                 <label style={styles.fieldGroup}>
                   <span style={styles.fieldLabel}>Coin quantity</span>
                   <input
@@ -404,6 +458,7 @@ export default function App() {
                   />
                 </label>
               </div>
+
               <label style={styles.fieldGroup}>
                 <span style={styles.fieldLabel}>Receiving wallet</span>
                 <input
@@ -417,6 +472,7 @@ export default function App() {
                   Verify recipient wallet address before posting.
                 </span>
               </label>
+
               <div style={styles.summaryBox}>
                 <div style={styles.summaryRow}>
                   <span>Trade total</span>
@@ -430,10 +486,12 @@ export default function App() {
                   Current fee: {DEFAULT_FEE_USDT.toFixed(4)} USDT · SPLIT_50_50
                 </div>
               </div>
+
               <button type="submit" disabled={submittingOrder} style={styles.primaryBtn}>
                 {submittingOrder ? 'Posting order...' : 'Post buy order →'}
               </button>
             </form>
+
             <div style={styles.card}>
               <div style={styles.cardHeaderRow}>
                 <div>
@@ -442,6 +500,7 @@ export default function App() {
                 </div>
                 <span style={styles.badge}>{orders.length} listed</span>
               </div>
+
               {loadingData ? (
                 <p style={styles.mutedText}>Loading orders...</p>
               ) : orders.length === 0 ? (
@@ -471,6 +530,7 @@ export default function App() {
             </div>
           </section>
         )}
+
         {activeTab === 'active_trades' && (
           <section style={styles.sectionStack}>
             <div style={styles.card}>
@@ -480,6 +540,7 @@ export default function App() {
                 Track your orders, wallet addresses, and transaction references.
               </p>
             </div>
+
             {!session?.user ? (
               <div style={styles.card}>
                 <p style={styles.mutedText}>Sign in to view your trades.</p>
@@ -504,6 +565,7 @@ export default function App() {
                       </div>
                       <span style={styles.statusPill}>{tr.status || 'OPEN'}</span>
                     </div>
+
                     <div style={styles.twoCol}>
                       <div>
                         <div style={styles.kicker}>TRADE AMOUNT</div>
@@ -514,14 +576,17 @@ export default function App() {
                         <strong>{Number(tr.coin_quantity || 0).toFixed(4)}</strong>
                       </div>
                     </div>
+
                     <div style={styles.fieldGroup}>
                       <div style={styles.kicker}>BUYER RECEIVING WALLET</div>
                       <div style={styles.monoBox}>{walletAddr}</div>
                     </div>
+
                     <div style={styles.fieldGroup}>
                       <div style={styles.kicker}>TRANSACTION REFERENCE</div>
                       <div style={styles.monoBox}>{tr.tx_reference || '—'}</div>
                     </div>
+
                     <div style={styles.addressCard}>
                       <div style={styles.kicker}>BEP20 WALLET ADDRESS</div>
                       <div style={styles.monoText}>{DEPOSIT_ADDRESS}</div>
@@ -539,6 +604,7 @@ export default function App() {
             )}
           </section>
         )}
+
         {activeTab === 'deposits' && (
           <section style={styles.sectionStack}>
             <div style={styles.card}>
@@ -556,12 +622,14 @@ export default function App() {
                 </div>
               </div>
             </div>
+
             <div style={styles.card}>
               <div style={styles.kicker}>DEPOSIT ADDRESS</div>
               <h3 style={styles.cardTitle}>Address display</h3>
               <p style={styles.mutedText}>
                 Send USDT to this address and enter your transfer details.
               </p>
+
               <div style={styles.addressCard}>
                 <div style={styles.monoText}>{DEPOSIT_ADDRESS}</div>
                 <button
@@ -572,6 +640,7 @@ export default function App() {
                   Copy address
                 </button>
               </div>
+
               <form onSubmit={handleSubmitDeposit} style={styles.formStack}>
                 <label style={styles.fieldGroup}>
                   <span style={styles.fieldLabel}>Amount</span>
@@ -585,6 +654,7 @@ export default function App() {
                   />
                   <span style={styles.helperText}>USDT amount</span>
                 </label>
+
                 <label style={styles.fieldGroup}>
                   <span style={styles.fieldLabel}>Transaction reference</span>
                   <input
@@ -595,6 +665,7 @@ export default function App() {
                     style={styles.input}
                   />
                 </label>
+
                 <label style={styles.fieldGroup}>
                   <span style={styles.fieldLabel}>Deposit receipt</span>
                   <input
@@ -607,6 +678,7 @@ export default function App() {
                     Image only · up to 5 MB · proof URL saved on submit
                   </span>
                 </label>
+
                 <button type="submit" disabled={submittingDeposit} style={styles.primaryBtn}>
                   {submittingDeposit ? 'Submitting deposit...' : 'Submit deposit'}
                 </button>
@@ -618,6 +690,7 @@ export default function App() {
     </div>
   );
 }
+
 const styles = {
   page: {
     minHeight: '100vh',
@@ -645,3 +718,339 @@ const styles = {
     border: '1px solid #1b2c3b',
   },
   authEmail: {
+    fontSize: '13px',
+    color: '#cbd5e1',
+  },
+  authForm: {
+    display: 'flex',
+    flexWrap: 'wrap',
+    alignItems: 'center',
+    gap: '8px',
+    width: '100%',
+  },
+  headerCard: {
+    display: 'flex',
+    flexWrap: 'wrap',
+    alignItems: 'center',
+    justifyContent: 'space-between',
+    gap: '12px',
+    padding: '16px',
+    borderRadius: '14px',
+    backgroundColor: '#0d1720',
+    border: '1px solid #1a2b3a',
+  },
+  brandRow: {
+    display: 'flex',
+    alignItems: 'center',
+    gap: '12px',
+  },
+  logoBadge: {
+    width: '40px',
+    height: '40px',
+    borderRadius: '10px',
+    backgroundColor: '#112926',
+    color: '#34d399',
+    display: 'flex',
+    alignItems: 'center',
+    justifyContent: 'center',
+    fontWeight: 700,
+  },
+  title: {
+    margin: 0,
+    fontSize: '18px',
+    fontWeight: 700,
+  },
+  subtitleRow: {
+    display: 'flex',
+    flexWrap: 'wrap',
+    alignItems: 'center',
+    gap: '10px',
+    marginTop: '4px',
+  },
+  subtitle: {
+    fontSize: '13px',
+    color: '#94a3b8',
+  },
+  statusDot: {
+    fontSize: '12px',
+    color: '#34d399',
+    fontWeight: 600,
+  },
+  balanceBox: {
+    padding: '10px 14px',
+    borderRadius: '10px',
+    backgroundColor: '#09121a',
+    border: '1px solid #182a38',
+    textAlign: 'right',
+  },
+  balanceLabel: {
+    fontSize: '10px',
+    letterSpacing: '0.06em',
+    color: '#94a3b8',
+  },
+  balanceValue: {
+    fontSize: '18px',
+    fontWeight: 700,
+    color: '#34d399',
+    marginTop: '2px',
+  },
+  tabs: {
+    display: 'grid',
+    gridTemplateColumns: 'repeat(3, 1fr)',
+    borderBottom: '1px solid #1b2c3b',
+  },
+  tabBtn: {
+    padding: '12px 8px',
+    background: 'transparent',
+    border: 'none',
+    borderBottom: '2px solid transparent',
+    color: '#94a3b8',
+    fontSize: '14px',
+    fontWeight: 600,
+    cursor: 'pointer',
+  },
+  tabActive: {
+    color: '#f8fafc',
+    borderBottomColor: '#2dd4bf',
+  },
+  sectionStack: {
+    display: 'flex',
+    flexDirection: 'column',
+    gap: '14px',
+  },
+  card: {
+    padding: '16px',
+    borderRadius: '14px',
+    backgroundColor: '#0d1720',
+    border: '1px solid #1a2b3a',
+    display: 'flex',
+    flexDirection: 'column',
+    gap: '12px',
+  },
+  cardHeaderRow: {
+    display: 'flex',
+    alignItems: 'flex-start',
+    justifyContent: 'space-between',
+    gap: '12px',
+  },
+  kicker: {
+    fontSize: '11px',
+    letterSpacing: '0.07em',
+    color: '#8da2b5',
+    fontWeight: 600,
+  },
+  sectionTitle: {
+    margin: '4px 0',
+    fontSize: '22px',
+    fontWeight: 700,
+  },
+  cardTitle: {
+    margin: '4px 0 0',
+    fontSize: '18px',
+    fontWeight: 700,
+  },
+  mutedText: {
+    margin: 0,
+    fontSize: '13px',
+    color: '#94a3b8',
+  },
+  helperText: {
+    fontSize: '12px',
+    color: '#8da2b5',
+  },
+  statBox: {
+    textAlign: 'right',
+  },
+  statNumber: {
+    fontSize: '22px',
+    fontWeight: 700,
+  },
+  pairRow: {
+    display: 'flex',
+    flexWrap: 'wrap',
+    gap: '8px',
+  },
+  pairChip: {
+    padding: '6px 12px',
+    borderRadius: '8px',
+    border: '1px solid #223647',
+    backgroundColor: '#09121a',
+    color: '#cbd5e1',
+    fontSize: '12px',
+    fontWeight: 600,
+    cursor: 'pointer',
+  },
+  pairChipActive: {
+    backgroundColor: '#122c2b',
+    borderColor: '#2dd4bf',
+    color: '#5eead4',
+  },
+  twoCol: {
+    display: 'grid',
+    gridTemplateColumns: 'repeat(auto-fit, minmax(180px, 1fr))',
+    gap: '12px',
+  },
+  fieldGroup: {
+    display: 'flex',
+    flexDirection: 'column',
+    gap: '6px',
+  },
+  fieldLabel: {
+    fontSize: '13px',
+    fontWeight: 600,
+    color: '#e2e8f0',
+  },
+  input: {
+    padding: '11px 12px',
+    borderRadius: '10px',
+    border: '1px solid #223647',
+    backgroundColor: '#081017',
+    color: '#f8fafc',
+    fontSize: '14px',
+  },
+  inputCompact: {
+    flex: 1,
+    minWidth: '180px',
+    padding: '8px 10px',
+    borderRadius: '8px',
+    border: '1px solid #223647',
+    backgroundColor: '#081017',
+    color: '#f8fafc',
+    fontSize: '13px',
+  },
+  summaryBox: {
+    padding: '12px',
+    borderRadius: '10px',
+    backgroundColor: '#09121a',
+    border: '1px solid #182a38',
+    display: 'flex',
+    flexDirection: 'column',
+    gap: '6px',
+  },
+  summaryRow: {
+    display: 'flex',
+    justifyContent: 'space-between',
+    fontSize: '13px',
+  },
+  primaryBtn: {
+    padding: '12px 16px',
+    borderRadius: '10px',
+    border: 'none',
+    backgroundColor: '#4ade80',
+    color: '#062012',
+    fontSize: '15px',
+    fontWeight: 700,
+    cursor: 'pointer',
+  },
+  primaryBtnCompact: {
+    padding: '8px 14px',
+    borderRadius: '8px',
+    border: 'none',
+    backgroundColor: '#4ade80',
+    color: '#062012',
+    fontSize: '13px',
+    fontWeight: 700,
+    cursor: 'pointer',
+  },
+  secondaryBtn: {
+    padding: '8px 12px',
+    borderRadius: '8px',
+    border: '1px solid #263d52',
+    backgroundColor: '#122130',
+    color: '#e2e8f0',
+    fontSize: '12px',
+    fontWeight: 600,
+    cursor: 'pointer',
+    alignSelf: 'flex-start',
+  },
+  addressCard: {
+    padding: '12px',
+    borderRadius: '10px',
+    backgroundColor: '#09121a',
+    border: '1px solid #1d3040',
+    display: 'flex',
+    flexDirection: 'column',
+    gap: '10px',
+  },
+  monoText: {
+    fontFamily: 'monospace',
+    fontSize: '13px',
+    color: '#f8fafc',
+    wordBreak: 'break-all',
+  },
+  monoBox: {
+    fontFamily: 'monospace',
+    fontSize: '13px',
+    padding: '10px 12px',
+    borderRadius: '8px',
+    backgroundColor: '#09121a',
+    border: '1px solid #182a38',
+    wordBreak: 'break-all',
+  },
+  badge: {
+    padding: '4px 10px',
+    borderRadius: '999px',
+    backgroundColor: '#132433',
+    color: '#cbd5e1',
+    fontSize: '12px',
+    fontWeight: 600,
+  },
+  statusPill: {
+    padding: '4px 10px',
+    borderRadius: '999px',
+    backgroundColor: '#0f2d28',
+    color: '#34d399',
+    fontSize: '12px',
+    fontWeight: 700,
+  },
+  emptyState: {
+    padding: '28px 16px',
+    borderRadius: '10px',
+    border: '1px dashed #223647',
+    textAlign: 'center',
+    display: 'flex',
+    flexDirection: 'column',
+    gap: '6px',
+  },
+  emptyTitle: {
+    fontSize: '16px',
+    fontWeight: 700,
+  },
+  listStack: {
+    display: 'flex',
+    flexDirection: 'column',
+    gap: '8px',
+  },
+  listItem: {
+    padding: '12px',
+    borderRadius: '10px',
+    backgroundColor: '#09121a',
+    border: '1px solid #182a38',
+    display: 'flex',
+    justifyContent: 'space-between',
+    alignItems: 'center',
+  },
+  formStack: {
+    display: 'flex',
+    flexDirection: 'column',
+    gap: '12px',
+    marginTop: '4px',
+  },
+  banner: {
+    padding: '10px 14px',
+    borderRadius: '10px',
+    fontSize: '13px',
+    fontWeight: 600,
+  },
+  bannerSuccess: {
+    backgroundColor: '#0f2d28',
+    color: '#6ee7b7',
+    border: '1px solid #1e594d',
+  },
+  bannerError: {
+    backgroundColor: '#2d1216',
+    color: '#fda4af',
+    border: '1px solid #6b222c',
+  },
+};
+ 
