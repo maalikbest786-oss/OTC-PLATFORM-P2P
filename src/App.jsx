@@ -22,6 +22,17 @@ const INITIAL_PAIRS = [
 const FEE_RATE_SPLIT = 0.5;
 const DEFAULT_FEE_USDT = 1.0;
 
+function generateUuid() {
+  if (typeof crypto !== 'undefined' && typeof crypto.randomUUID === 'function') {
+    return crypto.randomUUID();
+  }
+  return 'xxxxxxxx-xxxx-4xxx-yxxx-xxxxxxxxxxxx'.replace(/[xy]/g, (c) => {
+    const r = (Math.random() * 16) | 0;
+    const v = c === 'x' ? r : (r & 0x3) | 0x8;
+    return v.toString(16);
+  });
+}
+
 function getOrderQty(ord) {
   return Number(ord?.coin_quantity ?? ord?.coin_amount ?? 0) || 0;
 }
@@ -55,6 +66,7 @@ export default function App() {
   // Balance & database state
   const [availableBalance, setAvailableBalance] = useState(0);
   const [orders, setOrders] = useState([]);
+  const [allPairsOrdersCount, setAllPairsOrdersCount] = useState({});
   const [trades, setTrades] = useState([]);
   const [allTradesAdmin, setAllTradesAdmin] = useState([]);
   const [pendingDeposits, setPendingDeposits] = useState([]);
@@ -205,16 +217,32 @@ export default function App() {
   async function loadExchangeData() {
     setLoadingData(true);
     try {
-      const { data: openOrders, error: ordersError } = await supabase
+      const { data: allOpenOrders, error: ordersError } = await supabase
         .from('orders')
         .select('*')
-        .eq('pair', selectedPair)
         .order('created_at', { ascending: false });
 
-      if (!ordersError && Array.isArray(openOrders)) {
-        setOrders(openOrders);
+      if (!ordersError && Array.isArray(allOpenOrders)) {
+        const countsMap = {};
+        INITIAL_PAIRS.forEach((p) => {
+          countsMap[p] = 0;
+        });
+        allOpenOrders.forEach((o) => {
+          const isOpen =
+            String(o.status || 'OPEN').toUpperCase() === 'OPEN' && getOrderQty(o) > 0;
+          if (isOpen && o.pair) {
+            countsMap[o.pair] = (countsMap[o.pair] || 0) + 1;
+          }
+        });
+        setAllPairsOrdersCount(countsMap);
+
+        const pairFiltered = allOpenOrders.filter(
+          (o) => String(o.pair || INITIAL_PAIRS[0]) === selectedPair
+        );
+        setOrders(pairFiltered);
       } else {
         setOrders([]);
+        setAllPairsOrdersCount({});
       }
 
       if (session?.user?.id) {
@@ -607,6 +635,7 @@ export default function App() {
 
       const { error: insErr } = await supabase.from('kyc_verifications').insert([
         {
+          id: generateUuid(),
           user_id: session.user.id,
           user_email: session.user.email || '',
           full_name: kycFullName.trim(),
@@ -713,6 +742,7 @@ export default function App() {
 
       const { error } = await supabase.from('orders').insert([
         {
+          id: generateUuid(),
           user_id: session.user.id,
           creator_id: session.user.id,
           creator_name: session.user.email || '',
@@ -741,7 +771,7 @@ export default function App() {
       setReceivingWallet('');
       setStatusBanner({
         type: 'success',
-        text: `${orderSide === 'buy' ? 'Buy' : 'Sell'} order posted to the order book.`,
+        text: `${orderSide === 'buy' ? 'Buy' : 'Sell'} order posted for ${selectedPair}.`,
       });
       await loadExchangeData();
     } catch (err) {
@@ -849,6 +879,7 @@ export default function App() {
 
       const { error: tradeInsertError } = await supabase.from('trades').insert([
         {
+          id: generateUuid(),
           order_id: selectedOrderToTake.id,
           pair: selectedOrderToTake.pair || selectedPair,
           side: orderSideVal,
@@ -872,7 +903,7 @@ export default function App() {
         type: 'success',
         text: `Trade created for ${requestedQty} ${
           (selectedOrderToTake.pair || selectedPair).split('/')[0]
-        }.`,
+        } (${selectedOrderToTake.pair || selectedPair}).`,
       });
       await loadExchangeData();
     } catch (err) {
@@ -1093,6 +1124,7 @@ export default function App() {
 
       const { error: insertError } = await supabase.from('deposits').insert([
         {
+          id: generateUuid(),
           user_id: session.user.id,
           user_email: session.user.email,
           amount_usdt: amount,
@@ -1652,7 +1684,7 @@ export default function App() {
                   <div style={styles.kicker}>MARKETPLACE</div>
                   <h2 style={styles.sectionTitle}>Find your next trade</h2>
                   <p style={styles.mutedText}>
-                    Select an order to trade full or partial quantity.
+                    Select any pair to trade full or partial quantity across all pairs.
                   </p>
                 </div>
                 <div style={styles.statBox}>
@@ -1664,22 +1696,25 @@ export default function App() {
               </div>
 
               <div style={styles.pairRow}>
-                {INITIAL_PAIRS.map((pair) => (
-                  <button
-                    key={pair}
-                    type="button"
-                    onClick={() => {
-                      setSelectedPair(pair);
-                      setSelectedOrderToTake(null);
-                    }}
-                    style={{
-                      ...styles.pairChip,
-                      ...(selectedPair === pair ? styles.pairChipActive : {}),
-                    }}
-                  >
-                    {pair}
-                  </button>
-                ))}
+                {INITIAL_PAIRS.map((pair) => {
+                  const pCount = allPairsOrdersCount[pair] ?? 0;
+                  return (
+                    <button
+                      key={pair}
+                      type="button"
+                      onClick={() => {
+                        setSelectedPair(pair);
+                        setSelectedOrderToTake(null);
+                      }}
+                      style={{
+                        ...styles.pairChip,
+                        ...(selectedPair === pair ? styles.pairChipActive : {}),
+                      }}
+                    >
+                      {pair} {pCount > 0 ? `(${pCount})` : ''}
+                    </button>
+                  );
+                })}
               </div>
             </div>
 
@@ -1878,7 +1913,7 @@ export default function App() {
                   <div>—</div>
                   <div style={styles.emptyTitle}>No open orders yet</div>
                   <div style={styles.mutedText}>
-                    Post a buy or sell order to see it appear in the order book.
+                    Post a buy or sell order in {selectedPair} to see it appear here.
                   </div>
                 </div>
               ) : (
@@ -1928,7 +1963,8 @@ export default function App() {
               <div style={styles.kicker}>TRADE ACTIVITY & SETTLEMENT</div>
               <h2 style={styles.sectionTitle}>Active trades</h2>
               <p style={styles.mutedText}>
-                Submit Tx Hash & screenshot proof, confirm receipt, or raise a dispute.
+                Submit Tx Hash & screenshot proof, confirm receipt, or raise a dispute across all
+                pairs.
               </p>
             </div>
 
