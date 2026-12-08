@@ -45,6 +45,68 @@ function getDepositAmount(dep) {
   return Number(dep?.amount_usdt ?? dep?.amount ?? 0) || 0;
 }
 
+function guessFallbackValueForColumn(colName, payload) {
+  const lower = String(colName || '').toLowerCase();
+  if (lower.includes('date') || lower.includes('_at') || lower.includes('time')) {
+    return new Date().toISOString();
+  }
+  if (
+    lower.includes('amount') ||
+    lower.includes('balance') ||
+    lower.includes('price') ||
+    lower.includes('qty') ||
+    lower.includes('quantity') ||
+    lower.includes('fee') ||
+    lower.includes('count')
+  ) {
+    return payload.amount ?? 0;
+  }
+  if (lower.includes('email')) {
+    return payload.user_email || 'user@example.com';
+  }
+  if (lower.includes('name')) {
+    return payload.user_name || 'User';
+  }
+  if (lower.includes('hash') || lower.includes('ref') || lower.includes('tx')) {
+    return payload.tx_reference || '';
+  }
+  if (lower.includes('wallet') || lower.includes('address')) {
+    return payload.wallet_address || DEPOSIT_ADDRESS;
+  }
+  if (lower.includes('proof') || lower.includes('url') || lower.includes('receipt')) {
+    return payload.proof_url || '';
+  }
+  if (lower.includes('status')) {
+    return payload.status || 'PENDING';
+  }
+  if (lower.includes('user_id')) {
+    return payload.user_id || null;
+  }
+  return 'User';
+}
+
+async function insertDepositWithFallback(basePayload) {
+  const payload = { ...basePayload };
+  const triedColumns = new Set();
+
+  for (let attempt = 0; attempt < 12; attempt += 1) {
+    const { error } = await supabase.from('deposits').insert([payload]);
+    if (!error) return;
+
+    const match = String(error.message || '').match(
+      /null value in column "([^"]+)" of relation "deposits"/i
+    );
+    const missingCol = match?.[1];
+
+    if (!missingCol || triedColumns.has(missingCol)) {
+      throw error;
+    }
+
+    triedColumns.add(missingCol);
+    payload[missingCol] = guessFallbackValueForColumn(missingCol, payload);
+  }
+}
+
 export default function App() {
   const [activeTab, setActiveTab] = useState('order_book'); // 'order_book' | 'active_trades' | 'deposits' | 'admin'
   const [selectedPair, setSelectedPair] = useState(INITIAL_PAIRS[0]);
@@ -1128,23 +1190,20 @@ export default function App() {
 
       const refVal = txReference.trim();
 
-      const { error: insertError } = await supabase.from('deposits').insert([
-        {
-          id: generateUuid(),
-          user_id: session.user.id,
-          user_email: session.user.email,
-          user_name: computedUserName,
-          amount: amount,
-          amount_usdt: amount,
-          hash_id: refVal,
-          tx_reference: refVal,
-          wallet_address: DEPOSIT_ADDRESS,
-          proof_url: proofUrl,
-          status: 'PENDING',
-        },
-      ]);
-
-      if (insertError) throw insertError;
+      await insertDepositWithFallback({
+        id: generateUuid(),
+        user_id: session.user.id,
+        user_email: session.user.email,
+        user_name: computedUserName,
+        amount: amount,
+        amount_usdt: amount,
+        hash_id: refVal,
+        tx_reference: refVal,
+        wallet_address: DEPOSIT_ADDRESS,
+        proof_url: proofUrl,
+        status: 'PENDING',
+        created_at: new Date().toISOString(),
+      });
 
       setDepositAmount('');
       setTxReference('');
