@@ -59,13 +59,17 @@ function guessFallbackValueForColumn(colName, payload) {
     lower.includes('fee') ||
     lower.includes('count')
   ) {
-    return payload.amount ?? 0;
+    return payload.amount ?? payload.available_balance ?? 0;
   }
   if (lower.includes('email')) {
-    return payload.user_email || 'user@example.com';
+    return payload.user_email || payload.email || 'user@example.com';
   }
   if (lower.includes('name')) {
-    return payload.user_name || 'User';
+    return (
+      payload.name ||
+      payload.user_name ||
+      (payload.email ? String(payload.email).split('@')[0] : 'User')
+    );
   }
   if (lower.includes('hash') || lower.includes('ref') || lower.includes('tx')) {
     return payload.tx_reference || '';
@@ -80,21 +84,26 @@ function guessFallbackValueForColumn(colName, payload) {
     return payload.status || 'PENDING';
   }
   if (lower.includes('user_id')) {
-    return payload.user_id || null;
+    return payload.user_id || payload.id || null;
   }
   return 'User';
 }
 
-async function insertDepositWithFallback(basePayload) {
+async function insertWithFallback(tableName, basePayload) {
   const payload = { ...basePayload };
   const triedColumns = new Set();
 
-  for (let attempt = 0; attempt < 12; attempt += 1) {
-    const { error } = await supabase.from('deposits').insert([payload]);
-    if (!error) return;
+  for (let attempt = 0; attempt < 15; attempt += 1) {
+    const { data, error } = await supabase
+      .from(tableName)
+      .insert([payload])
+      .select()
+      .maybeSingle();
+
+    if (!error) return data;
 
     const match = String(error.message || '').match(
-      /null value in column "([^"]+)" of relation "deposits"/i
+      new RegExp(`null value in column "([^"]+)" of relation "${tableName}"`, 'i')
     );
     const missingCol = match?.[1];
 
@@ -1220,7 +1229,7 @@ export default function App() {
 
       const refVal = txReference.trim();
 
-      await insertDepositWithFallback({
+      await insertWithFallback('deposits', {
         id: generateUuid(),
         user_id: session.user.id,
         user_email: session.user.email,
@@ -1255,22 +1264,33 @@ export default function App() {
 
   async function handleAdminDepositAction(dep, nextStatus) {
     if (!isAdmin) return;
+    const normalizedNext = String(nextStatus || '').toUpperCase();
     const currentStatus = String(dep.status || 'PENDING').toUpperCase();
-    if (currentStatus === nextStatus) return;
+    if (currentStatus === normalizedNext) return;
 
     setUpdatingAdmin(true);
     setStatusBanner(null);
 
     try {
-      const { error: depErr } = await supabase
+      const { data: updatedDepRow, error: depErr } = await supabase
         .from('deposits')
-        .update({ status: nextStatus })
-        .eq('id', dep.id);
+        .update({ status: normalizedNext })
+        .eq('id', dep.id)
+        .select()
+        .maybeSingle();
 
       if (depErr) throw depErr;
 
+      const finalStatus = String(updatedDepRow?.status || normalizedNext).toUpperCase();
+
+      setPendingDeposits((prev) =>
+        prev.map((row) =>
+          row.id === dep.id ? { ...(updatedDepRow || row), status: finalStatus } : row
+        )
+      );
+
       let balanceMsg = '';
-      if (nextStatus === 'APPROVED' && currentStatus !== 'APPROVED' && dep.user_id) {
+      if (finalStatus === 'APPROVED' && currentStatus !== 'APPROVED' && dep.user_id) {
         const depositAmt = getDepositAmount(dep);
         const profile = await fetchUserBalanceRecord(dep.user_id);
 
@@ -1279,6 +1299,11 @@ export default function App() {
             profile?.available_balance ?? profile?.balance ?? profile?.usdt_balance ?? 0
           ) || 0;
         const updatedBal = Number((currentBal + depositAmt).toFixed(4));
+        const fallbackName =
+          profile?.name ||
+          profile?.user_name ||
+          dep.user_name ||
+          (dep.user_email ? String(dep.user_email).split('@')[0] : 'User');
 
         if (profile) {
           const matchCol = profile.id === dep.user_id ? 'id' : 'user_id';
@@ -1287,6 +1312,7 @@ export default function App() {
           const { error: balUpdErr } = await supabase
             .from('app_users')
             .update({
+              name: fallbackName,
               available_balance: updatedBal,
               balance: updatedBal,
               usdt_balance: updatedBal,
@@ -1295,29 +1321,16 @@ export default function App() {
 
           if (balUpdErr) throw balUpdErr;
         } else {
-          const { error: balInsErr } = await supabase.from('app_users').insert([
-            {
-              id: dep.user_id,
-              user_id: dep.user_id,
-              email: dep.user_email || '',
-              available_balance: updatedBal,
-              balance: updatedBal,
-              usdt_balance: updatedBal,
-            },
-          ]);
-
-          if (balInsErr) {
-            const { error: fallbackInsErr } = await supabase.from('app_users').insert([
-              {
-                id: dep.user_id,
-                email: dep.user_email || '',
-                available_balance: updatedBal,
-                balance: updatedBal,
-                usdt_balance: updatedBal,
-              },
-            ]);
-            if (fallbackInsErr) throw fallbackInsErr;
-          }
+          await insertWithFallback('app_users', {
+            id: dep.user_id,
+            user_id: dep.user_id,
+            name: fallbackName,
+            user_name: fallbackName,
+            email: dep.user_email || '',
+            available_balance: updatedBal,
+            balance: updatedBal,
+            usdt_balance: updatedBal,
+          });
         }
 
         balanceMsg = ` · Added ${depositAmt.toFixed(2)} USDT (New balance: ${updatedBal.toFixed(
@@ -1327,7 +1340,7 @@ export default function App() {
 
       setStatusBanner({
         type: 'success',
-        text: `Deposit marked as ${nextStatus}${balanceMsg}.`,
+        text: `Deposit marked as ${finalStatus}${balanceMsg}.`,
       });
       await loadExchangeData();
     } catch (err) {
