@@ -130,7 +130,12 @@ function guessFallbackValueForColumn(colName, payload) {
   if (lower.includes('wallet') || lower.includes('address')) {
     return payload.bep20_address || payload.wallet_address || DEPOSIT_ADDRESS;
   }
-  if (lower.includes('proof') || lower.includes('url') || lower.includes('receipt') || lower.includes('avatar')) {
+  if (
+    lower.includes('proof') ||
+    lower.includes('url') ||
+    lower.includes('receipt') ||
+    lower.includes('avatar')
+  ) {
     return payload.avatar_url || payload.proof_url || '';
   }
   if (lower.includes('status')) {
@@ -1154,6 +1159,7 @@ export default function App() {
     }
   }
 
+  // Trigger trg_withdrawal_approved handles balance deduction on status -> APPROVED
   async function handleAdminApproveWithdrawal(wd) {
     if (!isAdmin) return;
     const st = String(wd.status || 'PENDING').toUpperCase();
@@ -1172,20 +1178,11 @@ export default function App() {
         updated_at: new Date().toISOString(),
       });
 
-      if (totalDeduct > 0) {
-        await adjustUserBalance(
-          wd.user_id,
-          wd.user_email,
-          wd.user_name,
-          -totalDeduct
-        );
-      }
-
       setStatusBanner({
         type: 'success',
-        text: `Withdrawal approved and ${totalDeduct.toFixed(
+        text: `Withdrawal approved (${totalDeduct.toFixed(
           4
-        )} USDT deducted from ${wd.user_email || wd.user_name || 'user'}.`,
+        )} USDT deducted via database trigger for ${wd.user_email || wd.user_name || 'user'}).`,
       });
       await loadExchangeData();
     } catch (err) {
@@ -2063,6 +2060,7 @@ export default function App() {
     }
   }
 
+  // Trigger trg_deposit_approved handles balance credit on status -> APPROVED
   async function handleAdminDepositAction(dep, nextStatus) {
     if (!isAdmin) return;
     const normalizedNext = String(nextStatus || '').toUpperCase();
@@ -2086,6 +2084,7 @@ export default function App() {
       }
 
       const finalStatus = String(updatedDepRow.status || normalizedNext).toUpperCase();
+      const depositAmt = getDepositAmount(dep);
 
       setDepositStatusOverrides((prev) => ({
         ...prev,
@@ -2097,29 +2096,14 @@ export default function App() {
         )
       );
 
-      let balanceMsg = '';
-      if (finalStatus === 'APPROVED' && effectiveCurrent !== 'APPROVED') {
-        try {
-          const depositAmt = getDepositAmount(dep);
-          const updatedBal = await adjustUserBalance(
-            dep.user_id,
-            dep.user_email,
-            dep.user_name,
-            depositAmt
-          );
-          balanceMsg = ` · Added ${depositAmt.toFixed(
-            2
-          )} USDT (New balance: ${updatedBal.toFixed(2)} USDT)`;
-        } catch (balErr) {
-          balanceMsg = ` · Note: Deposit APPROVED, but balance sync warning: ${
-            balErr?.message || 'check app_users'
-          }`;
-        }
-      }
-
       setStatusBanner({
         type: 'success',
-        text: `Deposit marked as ${finalStatus}${balanceMsg}.`,
+        text:
+          finalStatus === 'APPROVED'
+            ? `Deposit marked as APPROVED (${depositAmt.toFixed(
+                2
+              )} USDT credited automatically via database trigger).`
+            : `Deposit marked as ${finalStatus}.`,
       });
       await loadExchangeData();
     } catch (err) {
