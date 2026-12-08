@@ -35,7 +35,7 @@ export default function App() {
   const [orderSide, setOrderSide] = useState('buy'); // 'buy' | 'sell'
   const [session, setSession] = useState(null);
 
-  // Auth: Email + Password login, Magic Link/OTP signup, Forgot Password, Set Password
+  // Auth: Email + Password login/signup, Email link signup, Forgot Password, Set Password
   const [authMode, setAuthMode] = useState('password'); // 'password' | 'email_link'
   const [authEmail, setAuthEmail] = useState('');
   const [authPassword, setAuthPassword] = useState('');
@@ -346,6 +346,39 @@ export default function App() {
         await supabase.auth.updateUser({ data: { password_set: true } });
         setAuthPassword('');
         setAuthMessage('Signed in successfully.');
+      }
+    } finally {
+      setAuthBusy(false);
+    }
+  }
+
+  async function handlePasswordSignUp(e) {
+    e.preventDefault();
+    setAuthMessage('');
+    if (!authEmail.trim() || !authPassword || authPassword.length < 6) {
+      setAuthMessage('Enter a valid email and a password of at least 6 characters.');
+      return;
+    }
+
+    setAuthBusy(true);
+    try {
+      const { data, error } = await supabase.auth.signUp({
+        email: authEmail.trim(),
+        password: authPassword,
+        options: {
+          data: { password_set: true },
+        },
+      });
+
+      if (error) {
+        setAuthMessage(error.message);
+      } else if (data?.session) {
+        setAuthPassword('');
+        setAuthMessage('Account created and signed in.');
+      } else {
+        setAuthMessage(
+          'Account created. If email confirmation is ON in Supabase, turn Confirm email OFF in Supabase Auth settings to log in immediately.'
+        );
       }
     } finally {
       setAuthBusy(false);
@@ -1187,7 +1220,6 @@ export default function App() {
 
   return (
     <div style={styles.page}>
-      {/* Set Password Modal right after first email sign-up / recovery */}
       {session?.user && showSetPasswordModal && (
         <div style={styles.modalBackdrop}>
           <form onSubmit={handleSaveNewPassword} style={styles.modalCard}>
@@ -1239,7 +1271,6 @@ export default function App() {
         </div>
       )}
 
-      {/* KYC Verification Popup */}
       {session?.user && !isAdmin && !showSetPasswordModal && showKycPopup && (
         <div style={styles.modalBackdrop}>
           <form onSubmit={handleSubmitKyc} style={styles.modalCard}>
@@ -1373,7 +1404,7 @@ export default function App() {
                     ...(authMode === 'password' ? styles.modePillActive : {}),
                   }}
                 >
-                  Email + Password Login
+                  Email + Password
                 </button>
                 <button
                   type="button"
@@ -1386,7 +1417,7 @@ export default function App() {
                     ...(authMode === 'email_link' ? styles.modePillActive : {}),
                   }}
                 >
-                  First-Time Email Signup
+                  Email Link Signup
                 </button>
               </div>
 
@@ -1408,6 +1439,14 @@ export default function App() {
                   />
                   <button type="submit" disabled={authBusy} style={styles.primaryBtnCompact}>
                     {authBusy ? 'Signing in...' : 'Log In'}
+                  </button>
+                  <button
+                    type="button"
+                    disabled={authBusy}
+                    onClick={handlePasswordSignUp}
+                    style={styles.secondaryBtn}
+                  >
+                    Create Account
                   </button>
                   <button
                     type="button"
