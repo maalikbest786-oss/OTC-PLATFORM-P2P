@@ -8,13 +8,21 @@ const DEPOSIT_ADDRESS = '0xD54f0CA87eCf1bd87aF4A26551dd88fB1c130f7D';
 
 const supabase = createClient(SUPABASE_URL, SUPABASE_PUBLISHABLE_KEY);
 
-const INITIAL_PAIRS = ['SIDRA/USDT', 'USDT/PKR'];
+const INITIAL_PAIRS = [
+  'SIDRA/USDT',
+  'RUBI/USDT',
+  'TIKCOIN/USDT',
+  'ITL/USDT',
+  'ITLG/USDT',
+  'VERY/USDT',
+];
 const FEE_RATE_SPLIT = 0.5;
 const DEFAULT_FEE_USDT = 1.0;
 
 export default function App() {
   const [activeTab, setActiveTab] = useState('order_book'); // 'order_book' | 'active_trades' | 'deposits'
   const [selectedPair, setSelectedPair] = useState(INITIAL_PAIRS[0]);
+  const [orderSide, setOrderSide] = useState('buy'); // 'buy' | 'sell'
   const [session, setSession] = useState(null);
   const [authEmail, setAuthEmail] = useState('');
   const [authMessage, setAuthMessage] = useState('');
@@ -44,7 +52,7 @@ export default function App() {
     return price * qty;
   }, [pricePerCoin, coinQuantity]);
 
-  const buyerFee = useMemo(() => {
+  const sideFee = useMemo(() => {
     return DEFAULT_FEE_USDT * FEE_RATE_SPLIT;
   }, []);
 
@@ -182,13 +190,22 @@ export default function App() {
     setStatusBanner(null);
 
     try {
+      const computedTotal =
+        orderSide === 'buy'
+          ? Number((price * qty + sideFee).toFixed(4))
+          : Number(Math.max(price * qty - sideFee, 0).toFixed(4));
+
       const { error } = await supabase.from('orders').insert([
         {
           user_id: session.user.id,
+          type: orderSide,
+          side: orderSide,
           pair: selectedPair,
           price_per_coin: price,
+          price: price,
           coin_quantity: qty,
-          total_usdt: Number((price * qty + buyerFee).toFixed(4)),
+          coin_amount: qty,
+          total_usdt: computedTotal,
           receiving_wallet: receivingWallet.trim(),
           status: 'OPEN',
         },
@@ -201,7 +218,7 @@ export default function App() {
       setReceivingWallet('');
       setStatusBanner({
         type: 'success',
-        text: 'Order posted to the order book.',
+        text: `${orderSide === 'buy' ? 'Buy' : 'Sell'} order posted to the order book.`,
       });
       await loadExchangeData();
     } catch (err) {
@@ -305,6 +322,8 @@ export default function App() {
       setSubmittingDeposit(false);
     }
   }
+
+  const baseCoin = selectedPair.split('/')[0] || 'COIN';
 
   return (
     <div style={styles.page}>
@@ -429,8 +448,34 @@ export default function App() {
             </div>
 
             <form onSubmit={handlePostOrder} style={styles.card}>
-              <div style={styles.kicker}>CREATE LISTING</div>
-              <h3 style={styles.cardTitle}>Place an order</h3>
+              <div style={styles.cardHeaderRow}>
+                <div>
+                  <div style={styles.kicker}>CREATE LISTING</div>
+                  <h3 style={styles.cardTitle}>Place an order ({selectedPair})</h3>
+                </div>
+                <div style={styles.sideSwitch}>
+                  <button
+                    type="button"
+                    onClick={() => setOrderSide('buy')}
+                    style={{
+                      ...styles.sideBtn,
+                      ...(orderSide === 'buy' ? styles.buyActive : {}),
+                    }}
+                  >
+                    Buy {baseCoin}
+                  </button>
+                  <button
+                    type="button"
+                    onClick={() => setOrderSide('sell')}
+                    style={{
+                      ...styles.sideBtn,
+                      ...(orderSide === 'sell' ? styles.sellActive : {}),
+                    }}
+                  >
+                    Sell {baseCoin}
+                  </button>
+                </div>
+              </div>
 
               <div style={styles.twoCol}>
                 <label style={styles.fieldGroup}>
@@ -447,7 +492,7 @@ export default function App() {
                 </label>
 
                 <label style={styles.fieldGroup}>
-                  <span style={styles.fieldLabel}>Coin quantity</span>
+                  <span style={styles.fieldLabel}>Coin quantity ({baseCoin})</span>
                   <input
                     type="number"
                     step="any"
@@ -460,7 +505,9 @@ export default function App() {
               </div>
 
               <label style={styles.fieldGroup}>
-                <span style={styles.fieldLabel}>Receiving wallet</span>
+                <span style={styles.fieldLabel}>
+                  {orderSide === 'buy' ? 'Receiving coin wallet' : 'Receiving USDT / payment wallet'}
+                </span>
                 <input
                   type="text"
                   placeholder="Enter wallet address"
@@ -479,16 +526,32 @@ export default function App() {
                   <strong>{tradeTotal.toFixed(2)} USDT</strong>
                 </div>
                 <div style={styles.summaryRow}>
-                  <span>Buyer fee (50% buyer / 50% seller)</span>
-                  <strong>+{buyerFee.toFixed(4)} USDT</strong>
+                  <span>
+                    {orderSide === 'buy' ? 'Buyer' : 'Seller'} fee (50% buyer / 50% seller)
+                  </span>
+                  <strong>
+                    {orderSide === 'buy' ? '+' : '-'}
+                    {sideFee.toFixed(4)} USDT
+                  </strong>
                 </div>
                 <div style={styles.helperText}>
                   Current fee: {DEFAULT_FEE_USDT.toFixed(4)} USDT · SPLIT_50_50
                 </div>
               </div>
 
-              <button type="submit" disabled={submittingOrder} style={styles.primaryBtn}>
-                {submittingOrder ? 'Posting order...' : 'Post buy order →'}
+              <button
+                type="submit"
+                disabled={submittingOrder}
+                style={{
+                  ...styles.primaryBtn,
+                  ...(orderSide === 'sell' ? styles.sellSubmitBtn : {}),
+                }}
+              >
+                {submittingOrder
+                  ? 'Posting order...'
+                  : orderSide === 'buy'
+                  ? `Post buy order (${baseCoin}) →`
+                  : `Post sell order (${baseCoin}) →`}
               </button>
             </form>
 
@@ -496,7 +559,7 @@ export default function App() {
               <div style={styles.cardHeaderRow}>
                 <div>
                   <div style={styles.kicker}>LOADED FROM SUPABASE</div>
-                  <h3 style={styles.cardTitle}>Open orders</h3>
+                  <h3 style={styles.cardTitle}>Open orders ({selectedPair})</h3>
                 </div>
                 <span style={styles.badge}>{orders.length} listed</span>
               </div>
@@ -508,23 +571,29 @@ export default function App() {
                   <div>—</div>
                   <div style={styles.emptyTitle}>No open orders yet</div>
                   <div style={styles.mutedText}>
-                    Post an order to see it appear in the order book.
+                    Post a buy or sell order to see it appear in the order book.
                   </div>
                 </div>
               ) : (
                 <div style={styles.listStack}>
-                  {orders.map((ord) => (
-                    <div key={ord.id} style={styles.listItem}>
-                      <div>
-                        <strong>{ord.pair || selectedPair}</strong>
-                        <div style={styles.mutedText}>
-                          Price: {Number(ord.price_per_coin || 0).toFixed(2)} USDT · Qty:{' '}
-                          {Number(ord.coin_quantity || 0)}
+                  {orders.map((ord) => {
+                    const sideLabel = String(ord.type || ord.side || 'buy').toUpperCase();
+                    const priceVal = Number(ord.price_per_coin ?? ord.price ?? 0);
+                    const qtyVal = Number(ord.coin_quantity ?? ord.coin_amount ?? 0);
+                    return (
+                      <div key={ord.id} style={styles.listItem}>
+                        <div>
+                          <strong>
+                            {sideLabel} · {ord.pair || selectedPair}
+                          </strong>
+                          <div style={styles.mutedText}>
+                            Price: {priceVal.toFixed(4)} USDT · Qty: {qtyVal}
+                          </div>
                         </div>
+                        <span style={styles.statusPill}>{ord.status || 'OPEN'}</span>
                       </div>
-                      <span style={styles.statusPill}>{ord.status || 'OPEN'}</span>
-                    </div>
-                  ))}
+                    );
+                  })}
                 </div>
               )}
             </div>
@@ -556,11 +625,14 @@ export default function App() {
             ) : (
               trades.map((tr) => {
                 const walletAddr = tr.receiving_wallet || DEPOSIT_ADDRESS;
+                const qtyVal = Number(tr.coin_quantity ?? tr.coin_amount ?? 0);
                 return (
                   <div key={tr.id} style={styles.card}>
                     <div style={styles.cardHeaderRow}>
                       <div>
-                        <div style={styles.kicker}>ORDER</div>
+                        <div style={styles.kicker}>
+                          {String(tr.type || tr.side || 'ORDER').toUpperCase()}
+                        </div>
                         <h3 style={styles.cardTitle}>{tr.pair || selectedPair}</h3>
                       </div>
                       <span style={styles.statusPill}>{tr.status || 'OPEN'}</span>
@@ -573,12 +645,12 @@ export default function App() {
                       </div>
                       <div>
                         <div style={styles.kicker}>COIN QUANTITY</div>
-                        <strong>{Number(tr.coin_quantity || 0).toFixed(4)}</strong>
+                        <strong>{qtyVal.toFixed(4)}</strong>
                       </div>
                     </div>
 
                     <div style={styles.fieldGroup}>
-                      <div style={styles.kicker}>BUYER RECEIVING WALLET</div>
+                      <div style={styles.kicker}>RECEIVING WALLET</div>
                       <div style={styles.monoBox}>{walletAddr}</div>
                     </div>
 
@@ -829,6 +901,7 @@ const styles = {
   },
   cardHeaderRow: {
     display: 'flex',
+    flexWrap: 'wrap',
     alignItems: 'flex-start',
     justifyContent: 'space-between',
     gap: '12px',
@@ -884,6 +957,32 @@ const styles = {
     backgroundColor: '#122c2b',
     borderColor: '#2dd4bf',
     color: '#5eead4',
+  },
+  sideSwitch: {
+    display: 'flex',
+    gap: '6px',
+    backgroundColor: '#09121a',
+    padding: '4px',
+    borderRadius: '10px',
+    border: '1px solid #1b2c3b',
+  },
+  sideBtn: {
+    padding: '6px 12px',
+    borderRadius: '7px',
+    border: 'none',
+    backgroundColor: 'transparent',
+    color: '#94a3b8',
+    fontSize: '12px',
+    fontWeight: 700,
+    cursor: 'pointer',
+  },
+  buyActive: {
+    backgroundColor: '#133824',
+    color: '#4ade80',
+  },
+  sellActive: {
+    backgroundColor: '#3b151a',
+    color: '#fb7185',
   },
   twoCol: {
     display: 'grid',
@@ -941,6 +1040,10 @@ const styles = {
     fontSize: '15px',
     fontWeight: 700,
     cursor: 'pointer',
+  },
+  sellSubmitBtn: {
+    backgroundColor: '#fb7185',
+    color: '#28070c',
   },
   primaryBtnCompact: {
     padding: '8px 14px',
