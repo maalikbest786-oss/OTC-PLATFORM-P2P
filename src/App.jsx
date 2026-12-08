@@ -21,8 +21,9 @@ const INITIAL_PAIRS = [
   'ITLG/USDT',
   'VERY/USDT',
 ];
-const FEE_RATE_SPLIT = 0.5;
 const DEFAULT_FEE_USDT = 1.0;
+// 'SPLIT_50_50' | 'BUYER_ALL' | 'SELLER_ALL'
+const DEFAULT_FEE_MODE = 'SPLIT_50_50';
 
 function generateUuid() {
   if (typeof crypto !== 'undefined' && typeof crypto.randomUUID === 'function') {
@@ -66,6 +67,22 @@ function formatRemainingTime(remainingMs) {
   const mins = String(Math.floor((totalSec % 3600) / 60)).padStart(2, '0');
   const secs = String(totalSec % 60).padStart(2, '0');
   return `${hrs}:${mins}:${secs}`;
+}
+
+function computeSideFees(totalFeeUsdt, feeMode) {
+  const safeFee = Math.max(0, Number(totalFeeUsdt) || 0);
+  const mode = String(feeMode || DEFAULT_FEE_MODE).toUpperCase();
+  if (mode === 'BUYER_ALL') {
+    return { buyerFee: safeFee, sellerFee: 0, mode: 'BUYER_ALL' };
+  }
+  if (mode === 'SELLER_ALL') {
+    return { buyerFee: 0, sellerFee: safeFee, mode: 'SELLER_ALL' };
+  }
+  return {
+    buyerFee: Number((safeFee * 0.5).toFixed(4)),
+    sellerFee: Number((safeFee * 0.5).toFixed(4)),
+    mode: 'SPLIT_50_50',
+  };
 }
 
 function sanitizePayloadForTable(tableName, obj) {
@@ -218,13 +235,13 @@ async function fetchUserBalanceRecord(userId, email) {
   return null;
 }
 
-async function addDepositToAppUser(userId, email, rawName, depositAmt) {
+async function adjustUserBalance(userId, email, rawName, deltaAmt) {
   const profile = await fetchUserBalanceRecord(userId, email);
   const currentBal =
     Number(
       profile?.available_balance ?? profile?.balance ?? profile?.usdt_balance ?? 0
     ) || 0;
-  const updatedBal = Number((currentBal + depositAmt).toFixed(4));
+  const updatedBal = Number(Math.max(0, currentBal + deltaAmt).toFixed(4));
   const resolvedName =
     profile?.name ||
     rawName ||
@@ -248,9 +265,9 @@ async function addDepositToAppUser(userId, email, rawName, depositAmt) {
     }
 
     await updateWithFallback('app_users', 'id', profile.id, balancePayload);
-  } else if (userId) {
+  } else if (userId || email) {
     await insertWithFallback('app_users', {
-      id: userId,
+      ...(userId ? { id: userId } : {}),
       name: resolvedName,
       email: email || '',
       available_balance: updatedBal,
@@ -264,10 +281,46 @@ async function addDepositToAppUser(userId, email, rawName, depositAmt) {
 
 export default function App() {
   const [activeTab, setActiveTab] = useState('order_book'); // 'order_book' | 'active_trades' | 'deposits' | 'admin'
-  const [selectedPair, setSelectedPair] = useState(INITIAL_PAIRS[0]);
+  const [pairs, setPairs] = useState(() => {
+    try {
+      const saved = localStorage.getItem('px_pairs_v1');
+      const parsed = saved ? JSON.parse(saved) : null;
+      return Array.isArray(parsed) && parsed.length > 0 ? parsed : INITIAL_PAIRS;
+    } catch {
+      return INITIAL_PAIRS;
+    }
+  });
+  const [selectedPair, setSelectedPair] = useState(() => pairs[0] || INITIAL_PAIRS[0]);
   const [orderSide, setOrderSide] = useState('buy'); // 'buy' | 'sell'
   const [session, setSession] = useState(null);
   const [nowMs, setNowMs] = useState(() => Date.now());
+
+  // Dynamic fee settings (editable in Admin)
+  const [feeUsdt, setFeeUsdt] = useState(() => {
+    try {
+      const saved = localStorage.getItem('px_fee_usdt_v1');
+      const val = saved !== null ? parseFloat(saved) : DEFAULT_FEE_USDT;
+      return !Number.isNaN(val) && val >= 0 ? val : DEFAULT_FEE_USDT;
+    } catch {
+      return DEFAULT_FEE_USDT;
+    }
+  });
+  const [feeMode, setFeeMode] = useState(() => {
+    try {
+      const saved = localStorage.getItem('px_fee_mode_v1');
+      const upper = String(saved || DEFAULT_FEE_MODE).toUpperCase();
+      return ['SPLIT_50_50', 'BUYER_ALL', 'SELLER_ALL'].includes(upper)
+        ? upper
+        : DEFAULT_FEE_MODE;
+    } catch {
+      return DEFAULT_FEE_MODE;
+    }
+  });
+
+  // Admin pair & fee form inputs
+  const [newPairInput, setNewPairInput] = useState('');
+  const [feeInput, setFeeInput] = useState(() => String(feeUsdt));
+  const [feeModeInput, setFeeModeInput] = useState(() => feeMode);
 
   // Auth state
   const [authMode, setAuthMode] = useState('password'); // 'password' | 'email_link'
@@ -341,21 +394,41 @@ export default function App() {
   const isKycApproved = isAdmin || kycStatusUpper === 'APPROVED';
   const isKycPending = !isAdmin && kycStatusUpper === 'PENDING';
 
+  const sideFees = useMemo(() => computeSideFees(feeUsdt, feeMode), [feeUsdt, feeMode]);
+
   const tradeTotal = useMemo(() => {
     const price = parseFloat(pricePerCoin) || 0;
     const qty = parseFloat(coinQuantity) || 0;
     return price * qty;
   }, [pricePerCoin, coinQuantity]);
 
-  const sideFee = useMemo(() => {
-    return DEFAULT_FEE_USDT * FEE_RATE_SPLIT;
-  }, []);
+  const displayedSideFee = useMemo(() => {
+    return orderSide === 'buy' ? sideFees.buyerFee : sideFees.sellerFee;
+  }, [orderSide, sideFees]);
 
   const takeOrderTotalUsdt = useMemo(() => {
     if (!selectedOrderToTake) return 0;
     const qty = parseFloat(takeQuantity) || 0;
     return qty * getOrderPrice(selectedOrderToTake);
   }, [selectedOrderToTake, takeQuantity]);
+
+  useEffect(() => {
+    try {
+      localStorage.setItem('px_pairs_v1', JSON.stringify(pairs));
+    } catch {}
+    if (pairs.length > 0 && !pairs.includes(selectedPair)) {
+      setSelectedPair(pairs[0]);
+    }
+  }, [pairs, selectedPair]);
+
+  useEffect(() => {
+    try {
+      localStorage.setItem('px_fee_usdt_v1', String(feeUsdt));
+      localStorage.setItem('px_fee_mode_v1', feeMode);
+    } catch {}
+    setFeeInput(String(feeUsdt));
+    setFeeModeInput(feeMode);
+  }, [feeUsdt, feeMode]);
 
   useEffect(() => {
     const interval = setInterval(() => {
@@ -407,12 +480,95 @@ export default function App() {
 
   useEffect(() => {
     loadExchangeData();
-  }, [session?.user?.id, session?.user?.email, selectedPair]);
+  }, [session?.user?.id, session?.user?.email, selectedPair, pairs]);
+
+  function handleAdminAddPair(e) {
+    e.preventDefault();
+    if (!isAdmin) return;
+    const raw = newPairInput.trim().toUpperCase().replace(/\s+/g, '');
+    if (!raw) {
+      setStatusBanner({
+        type: 'error',
+        text: 'Enter a trading pair (for example: BNB/USDT).',
+      });
+      return;
+    }
+    const formatted = raw.includes('/') ? raw : `${raw}/USDT`;
+    if (pairs.includes(formatted)) {
+      setStatusBanner({
+        type: 'error',
+        text: `${formatted} already exists in pairs.`,
+      });
+      return;
+    }
+    setPairs((prev) => [...prev, formatted]);
+    setNewPairInput('');
+    setStatusBanner({
+      type: 'success',
+      text: `Added new pair ${formatted}.`,
+    });
+  }
+
+  function handleAdminRemovePair(pairToRemove) {
+    if (!isAdmin) return;
+    if (pairs.length <= 1) {
+      setStatusBanner({
+        type: 'error',
+        text: 'At least one trading pair must remain active.',
+      });
+      return;
+    }
+    const nextPairs = pairs.filter((p) => p !== pairToRemove);
+    setPairs(nextPairs);
+    if (selectedPair === pairToRemove) {
+      setSelectedPair(nextPairs[0]);
+    }
+    setStatusBanner({
+      type: 'success',
+      text: `Removed pair ${pairToRemove}.`,
+    });
+  }
+
+  function handleAdminSaveFeeSettings(e) {
+    e.preventDefault();
+    if (!isAdmin) return;
+    const parsedFee = parseFloat(feeInput);
+    if (Number.isNaN(parsedFee) || parsedFee < 0) {
+      setStatusBanner({
+        type: 'error',
+        text: 'Enter a valid non-negative fee amount in USDT.',
+      });
+      return;
+    }
+    const nextMode = ['SPLIT_50_50', 'BUYER_ALL', 'SELLER_ALL'].includes(
+      String(feeModeInput).toUpperCase()
+    )
+      ? String(feeModeInput).toUpperCase()
+      : DEFAULT_FEE_MODE;
+
+    setFeeUsdt(Number(parsedFee.toFixed(4)));
+    setFeeMode(nextMode);
+    setStatusBanner({
+      type: 'success',
+      text: `Fee updated: ${parsedFee.toFixed(4)} USDT · Mode: ${nextMode}.`,
+    });
+  }
 
   async function finalizeTradeSettlement(tr, mode = 'CONFIRMED') {
-    const tradeAmt = Number(tr?.total_usdt || 0) || 0;
+    const tradeAmt =
+      Number(
+        tr?.total_usdt ??
+          Number(tr?.quantity || 0) * Number(tr?.price_per_coin || 0)
+      ) || 0;
+    const tradeFeeTotal =
+      typeof tr?.fee_usdt === 'number' ? tr.fee_usdt : feeUsdt;
+    const tradeFeeMode = tr?.fee_mode || feeMode;
+    const { buyerFee, sellerFee } = computeSideFees(tradeFeeTotal, tradeFeeMode);
+
+    const buyerId = tr?.buyer_id || null;
+    const buyerEmail = tr?.buyer_email || null;
     const sellerId = tr?.seller_id || null;
-    const sideLower = String(tr?.side || '').toLowerCase();
+    const sellerEmail = tr?.seller_email || null;
 
     await updateWithFallback('trades', 'id', tr.id, {
       buyer_confirmed: true,
@@ -420,8 +576,22 @@ export default function App() {
       updated_at: new Date().toISOString(),
     });
 
-    if (sideLower === 'sell' && sellerId && tradeAmt > 0) {
-      await addDepositToAppUser(sellerId, null, 'Seller', tradeAmt);
+    if ((buyerId || buyerEmail) && (tradeAmt > 0 || buyerFee > 0)) {
+      await adjustUserBalance(
+        buyerId,
+        buyerEmail,
+        'Buyer',
+        -(tradeAmt + buyerFee)
+      );
+    }
+
+    if ((sellerId || sellerEmail) && tradeAmt > 0) {
+      await adjustUserBalance(
+        sellerId,
+        sellerEmail,
+        'Seller',
+        tradeAmt - sellerFee
+      );
     }
   }
 
@@ -505,7 +675,7 @@ export default function App() {
 
       if (!ordersError && Array.isArray(allOpenOrders)) {
         const countsMap = {};
-        INITIAL_PAIRS.forEach((p) => {
+        pairs.forEach((p) => {
           countsMap[p] = 0;
         });
         allOpenOrders.forEach((o) => {
@@ -518,7 +688,7 @@ export default function App() {
         setAllPairsOrdersCount(countsMap);
 
         const pairFiltered = allOpenOrders.filter(
-          (o) => String(o.pair || INITIAL_PAIRS[0]) === selectedPair
+          (o) => String(o.pair || pairs[0] || INITIAL_PAIRS[0]) === selectedPair
         );
         setOrders(pairFiltered);
       } else {
@@ -1020,8 +1190,8 @@ export default function App() {
     try {
       const computedTotal =
         orderSide === 'buy'
-          ? Number((price * qty + sideFee).toFixed(4))
-          : Number(Math.max(price * qty - sideFee, 0).toFixed(4));
+          ? Number((price * qty + sideFees.buyerFee).toFixed(4))
+          : Number(Math.max(price * qty - sideFees.sellerFee, 0).toFixed(4));
 
       const { error } = await supabase.from('orders').insert([
         {
@@ -1124,15 +1294,18 @@ export default function App() {
       selectedOrderToTake.type || selectedOrderToTake.side || 'buy'
     ).toLowerCase();
     const takenUsdt = Number((requestedQty * priceVal).toFixed(4));
+    const takerIsBuyer = orderSideVal === 'sell';
+    const requiredBuyerDebit =
+      takenUsdt + (takerIsBuyer ? sideFees.buyerFee : 0);
 
-    if (!isAdmin && orderSideVal === 'buy' && availableBalance < takenUsdt) {
+    if (!isAdmin && takerIsBuyer && availableBalance < requiredBuyerDebit) {
       setStatusBanner({
         type: 'error',
-        text: `Low balance: Selected order amount is ${takenUsdt.toFixed(
+        text: `Low balance: Required amount is ${requiredBuyerDebit.toFixed(
           2
         )} USDT, which exceeds your available balance (${availableBalance.toFixed(
           2
-        )} USDT). Please select ${availableBalance.toFixed(2)} USDT or less.`,
+        )} USDT).`,
       });
       return;
     }
@@ -1188,6 +1361,8 @@ export default function App() {
           price_per_coin: priceVal,
           quantity: requestedQty,
           total_usdt: takenUsdt,
+          fee_usdt: feeUsdt,
+          fee_mode: feeMode,
           seller_sent: false,
           buyer_confirmed: false,
           status: 'AWAITING_PAYMENT',
@@ -1284,7 +1459,7 @@ export default function App() {
       await finalizeTradeSettlement(tr, 'CONFIRMED');
       setStatusBanner({
         type: 'success',
-        text: 'Trade confirmed and completed.',
+        text: 'Trade confirmed and completed. Buyer balance deducted and seller balance credited.',
       });
       await loadExchangeData();
     } catch (err) {
@@ -1488,7 +1663,7 @@ export default function App() {
       if (finalStatus === 'APPROVED' && effectiveCurrent !== 'APPROVED') {
         try {
           const depositAmt = getDepositAmount(dep);
-          const updatedBal = await addDepositToAppUser(
+          const updatedBal = await adjustUserBalance(
             dep.user_id,
             dep.user_email,
             dep.user_name,
@@ -2000,7 +2175,7 @@ export default function App() {
               </div>
 
               <div style={styles.pairRow}>
-                {INITIAL_PAIRS.map((pair) => {
+                {pairs.map((pair) => {
                   const pCount = allPairsOrdersCount[pair] ?? 0;
                   return (
                     <button
@@ -2174,15 +2349,13 @@ export default function App() {
                 </div>
                 <div style={styles.summaryRow}>
                   <span>
-                    {orderSide === 'buy' ? 'Buyer' : 'Seller'} fee (50% buyer / 50% seller)
+                    {orderSide === 'buy' ? 'Buyer' : 'Seller'} fee ({feeMode})
                   </span>
-                  <strong>
-                    {orderSide === 'buy' ? '+' : '-'}
-                    {sideFee.toFixed(4)} USDT
-                  </strong>
+                  <strong>{displayedSideFee.toFixed(4)} USDT</strong>
                 </div>
                 <div style={styles.helperText}>
-                  Current fee: {DEFAULT_FEE_USDT.toFixed(4)} USDT · SPLIT_50_50
+                  Total fee: {feeUsdt.toFixed(4)} USDT · Buyer fee: {sideFees.buyerFee.toFixed(4)}{' '}
+                  USDT · Seller fee: {sideFees.sellerFee.toFixed(4)} USDT
                 </div>
               </div>
 
@@ -2665,10 +2838,90 @@ export default function App() {
               <div style={styles.kicker}>ADMIN CONTROL PANEL</div>
               <h2 style={styles.sectionTitle}>Admin Dashboard</h2>
               <p style={styles.mutedText}>
-                Approve user KYC (ID front, back & selfie), inspect blockchain proofs & resolve
-                disputes, approve deposits, and update balances.
+                Manage trading pairs, adjust fees & fee payer mode (Split / All Buyer / All Seller),
+                review KYC, resolve disputes, and manage deposits & balances.
               </p>
             </div>
+
+            <div style={styles.card}>
+              <div style={styles.kicker}>TRADING PAIRS</div>
+              <h3 style={styles.cardTitle}>Add or Remove Pairs ({pairs.length})</h3>
+
+              <form onSubmit={handleAdminAddPair} style={styles.authForm}>
+                <input
+                  type="text"
+                  placeholder="New pair (e.g. BNB/USDT)"
+                  value={newPairInput}
+                  onChange={(e) => setNewPairInput(e.target.value)}
+                  style={styles.inputCompact}
+                />
+                <button type="submit" style={styles.primaryBtnCompact}>
+                  + Add Pair
+                </button>
+              </form>
+
+              <div style={styles.listStack}>
+                {pairs.map((p) => (
+                  <div key={p} style={styles.orderRowCard}>
+                    <strong>{p}</strong>
+                    <button
+                      type="button"
+                      onClick={() => handleAdminRemovePair(p)}
+                      style={styles.rejectBtn}
+                    >
+                      Remove
+                    </button>
+                  </div>
+                ))}
+              </div>
+            </div>
+
+            <form onSubmit={handleAdminSaveFeeSettings} style={styles.card}>
+              <div style={styles.kicker}>FEE CONFIGURATION</div>
+              <h3 style={styles.cardTitle}>Fee Amount & Payer Selection</h3>
+
+              <div style={styles.twoCol}>
+                <label style={styles.fieldGroup}>
+                  <span style={styles.fieldLabel}>Total Trade Fee (USDT)</span>
+                  <input
+                    type="number"
+                    step="any"
+                    min="0"
+                    value={feeInput}
+                    onChange={(e) => setFeeInput(e.target.value)}
+                    style={styles.input}
+                  />
+                </label>
+
+                <label style={styles.fieldGroup}>
+                  <span style={styles.fieldLabel}>Who Pays Fee?</span>
+                  <select
+                    value={feeModeInput}
+                    onChange={(e) => setFeeModeInput(e.target.value)}
+                    style={styles.input}
+                  >
+                    <option value="SPLIT_50_50">Half Split (50% Buyer / 50% Seller)</option>
+                    <option value="BUYER_ALL">All Fees Paid by Buyer</option>
+                    <option value="SELLER_ALL">All Fees Paid by Seller</option>
+                  </select>
+                </label>
+              </div>
+
+              <div style={styles.summaryBox}>
+                <div style={styles.summaryRow}>
+                  <span>Active Buyer Fee</span>
+                  <strong>{sideFees.buyerFee.toFixed(4)} USDT</strong>
+                </div>
+                <div style={styles.summaryRow}>
+                  <span>Active Seller Fee</span>
+                  <strong>{sideFees.sellerFee.toFixed(4)} USDT</strong>
+                </div>
+              </div>
+
+              <button type="submit" style={styles.primaryBtn}>
+                Save Fee Settings
+              </button>
+            </form>
 
             <div style={styles.card}>
               <div style={styles.kicker}>KYC VERIFICATIONS</div>
