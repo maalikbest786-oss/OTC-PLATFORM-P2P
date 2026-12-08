@@ -25,7 +25,8 @@ const INITIAL_PAIRS = [
   'ITLG/USDT',
   'VERY/USDT',
 ];
-const DEFAULT_FEE_USDT = 1.0;
+const DEFAULT_FEE_TYPE = 'PERCENTAGE'; // 'PERCENTAGE' or 'FIXED_USDT'
+const DEFAULT_FEE_VALUE = 1.0; // 1% default when PERCENTAGE
 const DEFAULT_FEE_MODE = 'SPLIT_50_50';
 const DEFAULT_WITHDRAW_FEE_USDT = 0.1;
 
@@ -72,6 +73,17 @@ function formatRemainingTime(remainingMs) {
   const mins = String(Math.floor((totalSec % 3600) / 60)).padStart(2, '0');
   const secs = String(totalSec % 60).padStart(2, '0');
   return `${hrs}:${mins}:${secs}`;
+}
+
+function computeTotalTradeFeeUsdt(tradeUsdtAmount, feeType, feeValue) {
+  const safeAmt = Math.max(0, Number(tradeUsdtAmount) || 0);
+  const safeRate = Math.max(0, Number(feeValue) || 0);
+  const typeUpper = String(feeType || DEFAULT_FEE_TYPE).toUpperCase();
+
+  if (typeUpper === 'PERCENTAGE') {
+    return Number(((safeAmt * safeRate) / 100).toFixed(4));
+  }
+  return Number(safeRate.toFixed(4));
 }
 
 function computeSideFees(totalFeeUsdt, feeMode) {
@@ -321,13 +333,22 @@ export default function App() {
   const [nowMs, setNowMs] = useState(() => Date.now());
   const seenTradeEventsRef = useRef(new Set());
 
-  const [feeUsdt, setFeeUsdt] = useState(() => {
+  const [feeType, setFeeType] = useState(() => {
     try {
-      const saved = localStorage.getItem('px_fee_usdt_v1');
-      const val = saved !== null ? parseFloat(saved) : DEFAULT_FEE_USDT;
-      return !Number.isNaN(val) && val >= 0 ? val : DEFAULT_FEE_USDT;
+      const saved = localStorage.getItem('px_fee_type_v1');
+      const upper = String(saved || DEFAULT_FEE_TYPE).toUpperCase();
+      return ['PERCENTAGE', 'FIXED_USDT'].includes(upper) ? upper : DEFAULT_FEE_TYPE;
     } catch {
-      return DEFAULT_FEE_USDT;
+      return DEFAULT_FEE_TYPE;
+    }
+  });
+  const [feeValue, setFeeValue] = useState(() => {
+    try {
+      const saved = localStorage.getItem('px_fee_value_v1');
+      const val = saved !== null ? parseFloat(saved) : DEFAULT_FEE_VALUE;
+      return !Number.isNaN(val) && val >= 0 ? val : DEFAULT_FEE_VALUE;
+    } catch {
+      return DEFAULT_FEE_VALUE;
     }
   });
   const [feeMode, setFeeMode] = useState(() => {
@@ -352,7 +373,8 @@ export default function App() {
   });
 
   const [newPairInput, setNewPairInput] = useState('');
-  const [feeInput, setFeeInput] = useState(() => String(feeUsdt));
+  const [feeTypeInput, setFeeTypeInput] = useState(() => feeType);
+  const [feeValueInput, setFeeValueInput] = useState(() => String(feeValue));
   const [feeModeInput, setFeeModeInput] = useState(() => feeMode);
   const [withdrawFeeInput, setWithdrawFeeInput] = useState(() => String(withdrawFeeUsdt));
 
@@ -468,80 +490,24 @@ export default function App() {
 
   const isSuspended = !isAdmin && (suspendedUntilMs > nowMs || isDisputeSuspended);
 
-  const sideFees = useMemo(() => computeSideFees(feeUsdt, feeMode), [feeUsdt, feeMode]);
+  const tradeTotal = useMemo(() => {
+    const price = parseFloat(pricePerCoin) || 0;
+    const qty = parseFloat(coinQuantity) || 0;
+    return price * qty;
+  }, [pricePerCoin, coinQuantity]);
 
-  function triggerAlert(type, title, text) {
-    setStatusBanner({ type, text });
-    setPopupAlert({ type, title, text });
-  }
+  const estimatedTotalFeeUsdt = useMemo(() => {
+    return computeTotalTradeFeeUsdt(tradeTotal, feeType, feeValue);
+  }, [tradeTotal, feeType, feeValue]);
 
-  function showLiveTradeAlert(row, currentUserId) {
-    if (!row?.id || !currentUserId) return;
-    const st = String(row.status || '').toUpperCase();
-    const eventKey = `${row.id}_${st}_${Boolean(row.seller_sent)}_${Boolean(
-      row.buyer_confirmed
-    )}`;
-    if (seenTradeEventsRef.current.has(eventKey)) return;
-    seenTradeEventsRef.current.add(eventKey);
+  const sideFees = useMemo(
+    () => computeSideFees(estimatedTotalFeeUsdt, feeMode),
+    [estimatedTotalFeeUsdt, feeMode]
+  );
 
-    if (row.seller_id === currentUserId && st === 'AWAITING_TRANSFER_FROM_SELLER') {
-      setPopupAlert({
-        type: 'success',
-        title: 'Order Picked — Send Transfer Proof',
-        text: `Buyer picked ${row.quantity || ''} coins (${Number(
-          row.total_usdt || 0
-        ).toFixed(2)} USDT) on ${row.pair || ''}. Submit Hash + Screenshot in Active Trades.`,
-      });
-    } else if (
-      row.buyer_id === currentUserId &&
-      (st === 'TRANSFERRED' || Boolean(row.seller_sent))
-    ) {
-      setPopupAlert({
-        type: 'success',
-        title: 'Seller Marked Transferred',
-        text: `Seller submitted transfer proof for ${row.quantity || ''} coins on ${
-          row.pair || ''
-        }. Confirm in Active Trades or it auto-completes in 2h.`,
-      });
-    } else if (
-      (row.buyer_id === currentUserId || row.seller_id === currentUserId) &&
-      (st === 'COMPLETED' || st === 'AUTO_COMPLETED')
-    ) {
-      setPopupAlert({
-        type: 'success',
-        title: 'Trade Completed',
-        text: `${row.pair || ''} (${row.quantity || ''} coins) is ${st}.`,
-      });
-    }
-  }
-
-  function getOrderCreatorFullName(ord) {
-    const creatorId =
-      ord?.creator_id || ord?.user_id || ord?.buyer_id || ord?.seller_id || '';
-    const kycName = creatorId ? kycNameByUserId[creatorId] : '';
-    const profileName = creatorId ? userNameById[creatorId] : '';
-    const rawName =
-      ord?.kyc_full_name ||
-      ord?.creator_full_name ||
-      kycName ||
-      profileName ||
-      ord?.creator_name ||
-      ord?.buyer_name ||
-      ord?.seller_name ||
-      'Verified Trader';
-
-    if (String(rawName).includes('@')) {
-      return profileName || kycName || String(rawName).split('@')[0];
-    }
-    return String(rawName).trim();
-  }
-
-  function getUserCompletionStats(userId) {
-    if (!userId || !userStatsById[userId]) {
-      return { total: 0, completed: 0, disputes: 0, rate: 100 };
-    }
-    return userStatsById[userId];
-  }
+  const displayedSideFee = useMemo(() => {
+    return orderSide === 'buy' ? sideFees.buyerFee : sideFees.sellerFee;
+  }, [orderSide, sideFees]);
 
   const matchedTradeItems = useMemo(
     () => trades.filter((t) => t._recordType === 'MATCHED_TRADE'),
@@ -571,7 +537,10 @@ export default function App() {
     let hold = 0;
     activeMatchedTrades.forEach((tr) => {
       const amt = Number(tr.total_usdt || 0) || 0;
-      const tFee = typeof tr.fee_usdt === 'number' ? tr.fee_usdt : feeUsdt;
+      const tFee =
+        typeof tr.fee_usdt === 'number'
+          ? tr.fee_usdt
+          : computeTotalTradeFeeUsdt(amt, feeType, feeValue);
       const tMode = tr.fee_mode || feeMode;
       const { buyerFee, sellerFee } = computeSideFees(tFee, tMode);
       if (tr.buyer_id === session.user.id) {
@@ -582,22 +551,12 @@ export default function App() {
       }
     });
     return Number(hold.toFixed(4));
-  }, [activeMatchedTrades, session?.user?.id, feeUsdt, feeMode]);
+  }, [activeMatchedTrades, session?.user?.id, feeType, feeValue, feeMode]);
 
   const displayAvailableBalance = useMemo(() => {
     if (isAdmin) return availableBalance;
     return Number(Math.max(0, availableBalance - escrowHoldUsdt).toFixed(2));
   }, [isAdmin, availableBalance, escrowHoldUsdt]);
-
-  const tradeTotal = useMemo(() => {
-    const price = parseFloat(pricePerCoin) || 0;
-    const qty = parseFloat(coinQuantity) || 0;
-    return price * qty;
-  }, [pricePerCoin, coinQuantity]);
-
-  const displayedSideFee = useMemo(() => {
-    return orderSide === 'buy' ? sideFees.buyerFee : sideFees.sellerFee;
-  }, [orderSide, sideFees]);
 
   const takeOrderTotalUsdt = useMemo(() => {
     if (!selectedOrderToTake) return 0;
@@ -700,14 +659,16 @@ export default function App() {
 
   useEffect(() => {
     try {
-      localStorage.setItem('px_fee_usdt_v1', String(feeUsdt));
+      localStorage.setItem('px_fee_type_v1', feeType);
+      localStorage.setItem('px_fee_value_v1', String(feeValue));
       localStorage.setItem('px_fee_mode_v1', feeMode);
       localStorage.setItem('px_withdraw_fee_v1', String(withdrawFeeUsdt));
     } catch {}
-    setFeeInput(String(feeUsdt));
+    setFeeTypeInput(feeType);
+    setFeeValueInput(String(feeValue));
     setFeeModeInput(feeMode);
     setWithdrawFeeInput(String(withdrawFeeUsdt));
-  }, [feeUsdt, feeMode, withdrawFeeUsdt]);
+  }, [feeType, feeValue, feeMode, withdrawFeeUsdt]);
 
   useEffect(() => {
     const interval = setInterval(() => {
@@ -789,6 +750,79 @@ export default function App() {
     };
   }, [session?.user?.id]);
 
+  function triggerAlert(type, title, text) {
+    setStatusBanner({ type, text });
+    setPopupAlert({ type, title, text });
+  }
+
+  function showLiveTradeAlert(row, currentUserId) {
+    if (!row?.id || !currentUserId) return;
+    const st = String(row.status || '').toUpperCase();
+    const eventKey = `${row.id}_${st}_${Boolean(row.seller_sent)}_${Boolean(
+      row.buyer_confirmed
+    )}`;
+    if (seenTradeEventsRef.current.has(eventKey)) return;
+    seenTradeEventsRef.current.add(eventKey);
+
+    if (row.seller_id === currentUserId && st === 'AWAITING_TRANSFER_FROM_SELLER') {
+      setPopupAlert({
+        type: 'success',
+        title: 'Order Picked — Send Transfer Proof',
+        text: `Buyer picked ${row.quantity || ''} coins (${Number(
+          row.total_usdt || 0
+        ).toFixed(2)} USDT) on ${row.pair || ''}. Submit Hash + Screenshot in Active Trades.`,
+      });
+    } else if (
+      row.buyer_id === currentUserId &&
+      (st === 'TRANSFERRED' || Boolean(row.seller_sent))
+    ) {
+      setPopupAlert({
+        type: 'success',
+        title: 'Seller Marked Transferred',
+        text: `Seller submitted transfer proof for ${row.quantity || ''} coins on ${
+          row.pair || ''
+        }. Confirm in Active Trades or it auto-completes in 2h.`,
+      });
+    } else if (
+      (row.buyer_id === currentUserId || row.seller_id === currentUserId) &&
+      (st === 'COMPLETED' || st === 'AUTO_COMPLETED')
+    ) {
+      setPopupAlert({
+        type: 'success',
+        title: 'Trade Completed',
+        text: `${row.pair || ''} (${row.quantity || ''} coins) is ${st}.`,
+      });
+    }
+  }
+
+  function getOrderCreatorFullName(ord) {
+    const creatorId =
+      ord?.creator_id || ord?.user_id || ord?.buyer_id || ord?.seller_id || '';
+    const kycName = creatorId ? kycNameByUserId[creatorId] : '';
+    const profileName = creatorId ? userNameById[creatorId] : '';
+    const rawName =
+      ord?.kyc_full_name ||
+      ord?.creator_full_name ||
+      kycName ||
+      profileName ||
+      ord?.creator_name ||
+      ord?.buyer_name ||
+      ord?.seller_name ||
+      'Verified Trader';
+
+    if (String(rawName).includes('@')) {
+      return profileName || kycName || String(rawName).split('@')[0];
+    }
+    return String(rawName).trim();
+  }
+
+  function getUserCompletionStats(userId) {
+    if (!userId || !userStatsById[userId]) {
+      return { total: 0, completed: 0, disputes: 0, rate: 100 };
+    }
+    return userStatsById[userId];
+  }
+
   function handleAdminAddPair(e) {
     e.preventDefault();
     if (!isAdmin) return;
@@ -824,12 +858,12 @@ export default function App() {
   function handleAdminSaveFeeSettings(e) {
     e.preventDefault();
     if (!isAdmin) return;
-    const parsedFee = parseFloat(feeInput);
+    const parsedFeeVal = parseFloat(feeValueInput);
     const parsedWithdrawFee = parseFloat(withdrawFeeInput);
 
     if (
-      Number.isNaN(parsedFee) ||
-      parsedFee < 0 ||
+      Number.isNaN(parsedFeeVal) ||
+      parsedFeeVal < 0 ||
       Number.isNaN(parsedWithdrawFee) ||
       parsedWithdrawFee < 0
     ) {
@@ -840,19 +874,33 @@ export default function App() {
       );
       return;
     }
+
+    const nextFeeType = ['PERCENTAGE', 'FIXED_USDT'].includes(
+      String(feeTypeInput).toUpperCase()
+    )
+      ? String(feeTypeInput).toUpperCase()
+      : DEFAULT_FEE_TYPE;
+
     const nextMode = ['SPLIT_50_50', 'BUYER_ALL', 'SELLER_ALL'].includes(
       String(feeModeInput).toUpperCase()
     )
       ? String(feeModeInput).toUpperCase()
       : DEFAULT_FEE_MODE;
 
-    setFeeUsdt(Number(parsedFee.toFixed(4)));
+    setFeeType(nextFeeType);
+    setFeeValue(Number(parsedFeeVal.toFixed(4)));
     setFeeMode(nextMode);
     setWithdrawFeeUsdt(Number(parsedWithdrawFee.toFixed(4)));
+
+    const feeDesc =
+      nextFeeType === 'PERCENTAGE'
+        ? `${parsedFeeVal.toFixed(2)}% of trade amount`
+        : `${parsedFeeVal.toFixed(4)} USDT fixed`;
+
     triggerAlert(
       'success',
       'Fees Saved',
-      `Trade fee ${parsedFee.toFixed(4)} USDT (${nextMode}) · Withdrawal fee ${parsedWithdrawFee.toFixed(4)} USDT.`
+      `Trade fee: ${feeDesc} (${nextMode}) · Withdrawal fee: ${parsedWithdrawFee.toFixed(4)} USDT.`
     );
   }
 
@@ -880,7 +928,9 @@ export default function App() {
           Number(activeRow?.quantity || 0) * Number(activeRow?.price_per_coin || 0)
       ) || 0;
     const tradeFeeTotal =
-      typeof activeRow?.fee_usdt === 'number' ? activeRow.fee_usdt : feeUsdt;
+      typeof activeRow?.fee_usdt === 'number'
+        ? activeRow.fee_usdt
+        : computeTotalTradeFeeUsdt(tradeAmt, feeType, feeValue);
     const tradeFeeMode = activeRow?.fee_mode || feeMode;
     const { buyerFee, sellerFee } = computeSideFees(tradeFeeTotal, tradeFeeMode);
 
@@ -1716,8 +1766,13 @@ export default function App() {
   async function handleCancelTradeWithLimit(tr) {
     if (!session?.user?.id || !isKycApproved) return;
 
-    if (tr.seller_id !== session.user.id) {
-      triggerAlert('error', 'Seller Only', 'Only the seller can cancel before transferring.');
+    const isBuyerRole = Boolean(tr.buyer_id && tr.buyer_id === session.user.id);
+    if (isBuyerRole || tr.seller_id !== session.user.id) {
+      triggerAlert(
+        'error',
+        'Seller Only',
+        'Buyer cannot cancel trades. Only seller can cancel before transfer.'
+      );
       return;
     }
 
@@ -2173,10 +2228,14 @@ export default function App() {
         session.user.email ||
         'Verified Trader';
 
+      const grossUsdt = price * qty;
+      const orderFeeTotal = computeTotalTradeFeeUsdt(grossUsdt, feeType, feeValue);
+      const orderSideSplit = computeSideFees(orderFeeTotal, feeMode);
+
       const computedTotal =
         orderSide === 'buy'
-          ? Number((price * qty + sideFees.buyerFee).toFixed(4))
-          : Number(Math.max(price * qty - sideFees.sellerFee, 0).toFixed(4));
+          ? Number((grossUsdt + orderSideSplit.buyerFee).toFixed(4))
+          : Number(Math.max(grossUsdt - orderSideSplit.sellerFee, 0).toFixed(4));
 
       await insertWithFallback('orders', {
         id: generateUuid(),
@@ -2297,9 +2356,11 @@ export default function App() {
       selectedOrderToTake.type || selectedOrderToTake.side || 'buy'
     ).toLowerCase();
     const takenUsdt = Number((requestedQty * priceVal).toFixed(4));
+    const computedTradeFee = computeTotalTradeFeeUsdt(takenUsdt, feeType, feeValue);
+    const computedTradeSideFees = computeSideFees(computedTradeFee, feeMode);
     const takerIsBuyer = orderSideVal === 'sell';
     const requiredBuyerDebit =
-      takenUsdt + (takerIsBuyer ? sideFees.buyerFee : 0);
+      takenUsdt + (takerIsBuyer ? computedTradeSideFees.buyerFee : 0);
 
     if (!isAdmin && takerIsBuyer && displayAvailableBalance < requiredBuyerDebit) {
       triggerAlert(
@@ -2376,7 +2437,7 @@ export default function App() {
         price_per_coin: priceVal,
         quantity: requestedQty,
         total_usdt: takenUsdt,
-        fee_usdt: feeUsdt,
+        fee_usdt: computedTradeFee,
         fee_mode: feeMode,
         seller_sent: false,
         buyer_confirmed: false,
@@ -2709,6 +2770,11 @@ export default function App() {
   const visibleOpenOrders = orders.filter(
     (ord) => String(ord.status || 'OPEN').toUpperCase() === 'OPEN' && getOrderQty(ord) > 0
   );
+
+  const feeSummaryLabel =
+    feeType === 'PERCENTAGE'
+      ? `${feeValue.toFixed(2)}% of trade`
+      : `${feeValue.toFixed(4)} USDT fixed`;
 
   return (
     <div style={styles.page}>
@@ -3309,6 +3375,17 @@ export default function App() {
                     <span>Selected trade total</span>
                     <strong>{takeOrderTotalUsdt.toFixed(4)} USDT</strong>
                   </div>
+                  <div style={styles.summaryRow}>
+                    <span>Estimated trade fee ({feeSummaryLabel})</span>
+                    <strong>
+                      {computeTotalTradeFeeUsdt(
+                        takeOrderTotalUsdt,
+                        feeType,
+                        feeValue
+                      ).toFixed(4)}{' '}
+                      USDT
+                    </strong>
+                  </div>
                 </div>
 
                 <button type="submit" disabled={takingOrder} style={styles.primaryBtn}>
@@ -3397,13 +3474,14 @@ export default function App() {
                 </div>
                 <div style={styles.summaryRow}>
                   <span>
-                    {orderSide === 'buy' ? 'Buyer' : 'Seller'} fee ({feeMode})
+                    {orderSide === 'buy' ? 'Buyer' : 'Seller'} fee ({feeMode} · {feeSummaryLabel})
                   </span>
                   <strong>{displayedSideFee.toFixed(4)} USDT</strong>
                 </div>
                 <div style={styles.helperText}>
-                  Total fee: {feeUsdt.toFixed(4)} USDT · Buyer fee: {sideFees.buyerFee.toFixed(4)}{' '}
-                  USDT · Seller fee: {sideFees.sellerFee.toFixed(4)} USDT
+                  Total fee: {estimatedTotalFeeUsdt.toFixed(4)} USDT · Buyer fee:{' '}
+                  {sideFees.buyerFee.toFixed(4)} USDT · Seller fee: {sideFees.sellerFee.toFixed(4)}{' '}
+                  USDT
                 </div>
               </div>
 
@@ -3535,7 +3613,9 @@ export default function App() {
               <>
                 {matchedTradeItems.map((tr) => {
                   const isBuyer = Boolean(tr.buyer_id && tr.buyer_id === session.user.id);
-                  const isSeller = Boolean(tr.seller_id && tr.seller_id === session.user.id);
+                  const isSeller = Boolean(
+                    !isBuyer && tr.seller_id && tr.seller_id === session.user.id
+                  );
                   const stUpper = String(tr.status || 'AWAITING_TRANSFER_FROM_SELLER').toUpperCase();
                   const isDisputed = stUpper === 'DISPUTED';
                   const isCancelled = stUpper === 'CANCELLED';
@@ -3549,6 +3629,7 @@ export default function App() {
                     stUpper === 'SENT_AWAITING_BUYER';
 
                   const canSellerCancelBeforeTransfer =
+                    !isBuyer &&
                     isSeller &&
                     !isCompleted &&
                     !isDisputed &&
@@ -3703,7 +3784,7 @@ export default function App() {
                         </div>
                       )}
 
-                      {!isCompleted && !isDisputed && !isCancelled && !isSeller && isBuyer && (
+                      {!isCompleted && !isDisputed && !isCancelled && isBuyer && (
                         <div style={styles.orderActions}>
                           {isAlreadyTransferred ? (
                             <button
@@ -4588,17 +4669,33 @@ export default function App() {
 
             <form onSubmit={handleAdminSaveFeeSettings} style={styles.card}>
               <div style={styles.kicker}>FEE CONFIGURATION</div>
-              <h3 style={styles.cardTitle}>Trade Fees, Payer Mode & Withdrawal Fee</h3>
+              <h3 style={styles.cardTitle}>Trade Fees (% or Fixed), Payer Mode & Withdrawal Fee</h3>
 
               <div style={styles.twoCol}>
                 <label style={styles.fieldGroup}>
-                  <span style={styles.fieldLabel}>Total Trade Fee (USDT)</span>
+                  <span style={styles.fieldLabel}>Trade Fee Type</span>
+                  <select
+                    value={feeTypeInput}
+                    onChange={(e) => setFeeTypeInput(e.target.value)}
+                    style={styles.input}
+                  >
+                    <option value="PERCENTAGE">Percentage (% of Trade USDT)</option>
+                    <option value="FIXED_USDT">Fixed Amount (USDT)</option>
+                  </select>
+                </label>
+
+                <label style={styles.fieldGroup}>
+                  <span style={styles.fieldLabel}>
+                    {feeTypeInput === 'PERCENTAGE'
+                      ? 'Trade Fee Percentage (%)'
+                      : 'Fixed Trade Fee (USDT)'}
+                  </span>
                   <input
                     type="number"
                     step="any"
                     min="0"
-                    value={feeInput}
-                    onChange={(e) => setFeeInput(e.target.value)}
+                    value={feeValueInput}
+                    onChange={(e) => setFeeValueInput(e.target.value)}
                     style={styles.input}
                   />
                 </label>
@@ -4631,12 +4728,19 @@ export default function App() {
 
               <div style={styles.summaryBox}>
                 <div style={styles.summaryRow}>
-                  <span>Active Buyer Trade Fee</span>
-                  <strong>{sideFees.buyerFee.toFixed(4)} USDT</strong>
+                  <span>Active Trade Fee Rule</span>
+                  <strong>{feeSummaryLabel}</strong>
                 </div>
                 <div style={styles.summaryRow}>
-                  <span>Active Seller Trade Fee</span>
-                  <strong>{sideFees.sellerFee.toFixed(4)} USDT</strong>
+                  <span>Sample 100 USDT Trade Fee</span>
+                  <strong>
+                    {computeTotalTradeFeeUsdt(
+                      100,
+                      feeTypeInput,
+                      parseFloat(feeValueInput) || 0
+                    ).toFixed(4)}{' '}
+                    USDT
+                  </strong>
                 </div>
                 <div style={styles.summaryRow}>
                   <span>Active Withdrawal Fee</span>
