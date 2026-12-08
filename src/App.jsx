@@ -1,0 +1,3351 @@
+import React, { useEffect, useMemo, useState } from 'react';
+import { createClient } from '@supabase/supabase-js';
+
+const SUPABASE_URL = 'https://wobyttuvrgrzjyakvhkk.supabase.co';
+const SUPABASE_PUBLISHABLE_KEY = 'sb_publishable_XM7hPwvPrridh6zqFORX0g_pq0CM6U7';
+const STORAGE_BUCKET = 'deposit-proofs';
+const FALLBACK_PROOF_BUCKET = 'Exchange-proofs';
+const KYC_BUCKET = 'kyc-documents';
+const DEPOSIT_ADDRESS = '0xD54f0CA87eCf1bd87aF4A26551dd88fB1c130f7D';
+const ADMIN_EMAIL = 'wellwisher1413@gmail.com';
+
+const supabase = createClient(SUPABASE_URL, SUPABASE_PUBLISHABLE_KEY);
+
+const INITIAL_PAIRS = [
+  'SIDRA/USDT',
+  'RUBI/USDT',
+  'TIKCOIN/USDT',
+  'ITL/USDT',
+  'ITLG/USDT',
+  'VERY/USDT',
+];
+const FEE_RATE_SPLIT = 0.5;
+const DEFAULT_FEE_USDT = 1.0;
+
+function generateUuid() {
+  if (typeof crypto !== 'undefined' && typeof crypto.randomUUID === 'function') {
+    return crypto.randomUUID();
+  }
+  return 'xxxxxxxx-xxxx-4xxx-yxxx-xxxxxxxxxxxx'.replace(/[xy]/g, (c) => {
+    const r = (Math.random() * 16) | 0;
+    const v = c === 'x' ? r : (r & 0x3) | 0x8;
+    return v.toString(16);
+  });
+}
+
+function getOrderQty(ord) {
+  return Number(ord?.coin_quantity ?? ord?.coin_amount ?? 0) || 0;
+}
+
+function getOrderPrice(ord) {
+  return Number(ord?.price_per_coin ?? ord?.price ?? 0) || 0;
+}
+
+function getDepositAmount(dep) {
+  return Number(dep?.amount_usdt ?? dep?.amount ?? 0) || 0;
+}
+
+function sanitizePayloadForTable(tableName, obj) {
+  const clean = { ...obj };
+  if (tableName === 'app_users') {
+    delete clean.user_id;
+  }
+  return clean;
+}
+
+function guessFallbackValueForColumn(colName, payload) {
+  const lower = String(colName || '').toLowerCase();
+  if (lower.includes('date') || lower.includes('_at') || lower.includes('time')) {
+    return new Date().toISOString();
+  }
+  if (
+    lower.includes('amount') ||
+    lower.includes('balance') ||
+    lower.includes('price') ||
+    lower.includes('qty') ||
+    lower.includes('quantity') ||
+    lower.includes('fee') ||
+    lower.includes('count')
+  ) {
+    return payload.amount ?? payload.available_balance ?? payload.balance ?? 0;
+  }
+  if (lower.includes('email')) {
+    return payload.user_email || payload.email || 'user@example.com';
+  }
+  if (lower.includes('name')) {
+    return (
+      payload.name ||
+      payload.user_name ||
+      (payload.email ? String(payload.email).split('@')[0] : 'User')
+    );
+  }
+  if (lower.includes('role')) {
+    return payload.role || 'user';
+  }
+  if (lower.includes('hash') || lower.includes('ref') || lower.includes('tx')) {
+    return payload.tx_reference || '';
+  }
+  if (lower.includes('wallet') || lower.includes('address')) {
+    return payload.wallet_address || DEPOSIT_ADDRESS;
+  }
+  if (lower.includes('proof') || lower.includes('url') || lower.includes('receipt')) {
+    return payload.proof_url || '';
+  }
+  if (lower.includes('status')) {
+    return payload.status || 'PENDING';
+  }
+  return 'User';
+}
+
+function extractMissingSchemaColumn(errMsg, tableName) {
+  const msg = String(errMsg || '');
+  const notNullMatch = msg.match(
+    new RegExp(`null value in column "([^"]+)" of relation "${tableName}"`, 'i')
+  );
+  if (notNullMatch?.[1]) {
+    return { type: 'NOT_NULL', column: notNullMatch[1] };
+  }
+
+  const schemaCacheMatch = msg.match(
+    new RegExp(`Could not find the '([^']+)' column of '${tableName}'`, 'i')
+  );
+  if (schemaCacheMatch?.[1]) {
+    return { type: 'MISSING_COL', column: schemaCacheMatch[1] };
+  }
+
+  return null;
+}
+
+async function insertWithFallback(tableName, basePayload) {
+  const payload = sanitizePayloadForTable(tableName, basePayload);
+  const triedColumns = new Set();
+
+  for (let attempt = 0; attempt < 25; attempt += 1) {
+    const safePayload = sanitizePayloadForTable(tableName, payload);
+    const { data, error } = await supabase
+      .from(tableName)
+      .insert([safePayload])
+      .select()
+      .maybeSingle();
+
+    if (!error) return data;
+
+    const info = extractMissingSchemaColumn(error.message, tableName);
+    if (!info || !info.column || triedColumns.has(`${info.type}:${info.column}`)) {
+      throw error;
+    }
+
+    triedColumns.add(`${info.type}:${info.column}`);
+    if (info.type === 'MISSING_COL') {
+      delete payload[info.column];
+    } else {
+      payload[info.column] = guessFallbackValueForColumn(info.column, payload);
+    }
+  }
+}
+
+async function updateWithFallback(tableName, matchCol, matchVal, baseUpdates) {
+  const updates = sanitizePayloadForTable(tableName, baseUpdates);
+  const triedColumns = new Set();
+
+  for (let attempt = 0; attempt < 20; attempt += 1) {
+    const safeUpdates = sanitizePayloadForTable(tableName, updates);
+    const { data, error } = await supabase
+      .from(tableName)
+      .update(safeUpdates)
+      .eq(matchCol, matchVal)
+      .select()
+      .maybeSingle();
+
+    if (!error) return data;
+
+    const info = extractMissingSchemaColumn(error.message, tableName);
+    if (!info || !info.column || triedColumns.has(`${info.type}:${info.column}`)) {
+      throw error;
+    }
+
+    triedColumns.add(`${info.type}:${info.column}`);
+    if (info.type === 'MISSING_COL') {
+      delete updates[info.column];
+    } else {
+      updates[info.column] = guessFallbackValueForColumn(info.column, updates);
+    }
+  }
+}
+
+async function fetchUserBalanceRecord(userId, email) {
+  if (userId) {
+    const { data: byId } = await supabase
+      .from('app_users')
+      .select('*')
+      .eq('id', userId)
+      .maybeSingle();
+    if (byId) return byId;
+  }
+
+  if (email) {
+    const { data: byEmail } = await supabase
+      .from('app_users')
+      .select('*')
+      .eq('email', email)
+      .maybeSingle();
+    if (byEmail) return byEmail;
+  }
+
+  return null;
+}
+
+async function addDepositToAppUser(userId, email, rawName, depositAmt) {
+  const profile = await fetchUserBalanceRecord(userId, email);
+  const currentBal =
+    Number(
+      profile?.available_balance ?? profile?.balance ?? profile?.usdt_balance ?? 0
+    ) || 0;
+  const updatedBal = Number((currentBal + depositAmt).toFixed(4));
+  const resolvedName =
+    profile?.name ||
+    rawName ||
+    (email ? String(email).split('@')[0] : 'User');
+
+  if (profile && profile.id) {
+    const balancePayload = {};
+    if ('available_balance' in profile) balancePayload.available_balance = updatedBal;
+    if ('balance' in profile) balancePayload.balance = updatedBal;
+    if ('usdt_balance' in profile) balancePayload.usdt_balance = updatedBal;
+    if (Object.keys(balancePayload).length === 0) {
+      balancePayload.available_balance = updatedBal;
+      balancePayload.balance = updatedBal;
+      balancePayload.usdt_balance = updatedBal;
+    }
+    if ('name' in profile && !profile.name) {
+      balancePayload.name = resolvedName;
+    }
+    if ('email' in profile && !profile.email && email) {
+      balancePayload.email = email;
+    }
+
+    await updateWithFallback('app_users', 'id', profile.id, balancePayload);
+  } else if (userId) {
+    await insertWithFallback('app_users', {
+      id: userId,
+      name: resolvedName,
+      email: email || '',
+      available_balance: updatedBal,
+      balance: updatedBal,
+      usdt_balance: updatedBal,
+    });
+  }
+
+  return updatedBal;
+}
+
+export default function App() {
+  const [activeTab, setActiveTab] = useState('order_book'); // 'order_book' | 'active_trades' | 'deposits' | 'admin'
+  const [selectedPair, setSelectedPair] = useState(INITIAL_PAIRS[0]);
+  const [orderSide, setOrderSide] = useState('buy'); // 'buy' | 'sell'
+  const [session, setSession] = useState(null);
+
+  // Auth state
+  const [authMode, setAuthMode] = useState('password'); // 'password' | 'email_link'
+  const [authEmail, setAuthEmail] = useState('');
+  const [authPassword, setAuthPassword] = useState('');
+  const [authMessage, setAuthMessage] = useState('');
+  const [authBusy, setAuthBusy] = useState(false);
+
+  const [showSetPasswordModal, setShowSetPasswordModal] = useState(false);
+  const [newPassword, setNewPassword] = useState('');
+  const [confirmPassword, setConfirmPassword] = useState('');
+  const [savingPassword, setSavingPassword] = useState(false);
+
+  // Balance & database state
+  const [availableBalance, setAvailableBalance] = useState(0);
+  const [orders, setOrders] = useState([]);
+  const [allPairsOrdersCount, setAllPairsOrdersCount] = useState({});
+  const [trades, setTrades] = useState([]);
+  const [allTradesAdmin, setAllTradesAdmin] = useState([]);
+  const [pendingDeposits, setPendingDeposits] = useState([]);
+  const [depositStatusOverrides, setDepositStatusOverrides] = useState({});
+  const [usersList, setUsersList] = useState([]);
+  const [kycSubmissionsAdmin, setKycSubmissionsAdmin] = useState([]);
+  const [loadingData, setLoadingData] = useState(true);
+  const [statusBanner, setStatusBanner] = useState(null);
+
+  // KYC popup & form state
+  const [kycRecord, setKycRecord] = useState(null);
+  const [showKycPopup, setShowKycPopup] = useState(false);
+  const [kycFullName, setKycFullName] = useState('');
+  const [kycIdNumber, setKycIdNumber] = useState('');
+  const [frontIdFile, setFrontIdFile] = useState(null);
+  const [backIdFile, setBackIdFile] = useState(null);
+  const [selfieFile, setSelfieFile] = useState(null);
+  const [submittingKyc, setSubmittingKyc] = useState(false);
+
+  // Order form state
+  const [pricePerCoin, setPricePerCoin] = useState('');
+  const [coinQuantity, setCoinQuantity] = useState('');
+  const [receivingWallet, setReceivingWallet] = useState('');
+  const [submittingOrder, setSubmittingOrder] = useState(false);
+
+  // Take / Partial Fill order state
+  const [selectedOrderToTake, setSelectedOrderToTake] = useState(null);
+  const [takeQuantity, setTakeQuantity] = useState('');
+  const [takingOrder, setTakingOrder] = useState(false);
+
+  // Active trade proof & dispute per-trade state
+  const [tradeHashInputs, setTradeHashInputs] = useState({});
+  const [tradeProofFiles, setTradeProofFiles] = useState({});
+  const [disputeBoxOpen, setDisputeBoxOpen] = useState({});
+  const [disputeReasonInputs, setDisputeReasonInputs] = useState({});
+  const [submittingTradeAction, setSubmittingTradeAction] = useState(null);
+
+  // Deposit form state
+  const [depositAmount, setDepositAmount] = useState('');
+  const [txReference, setTxReference] = useState('');
+  const [receiptFile, setReceiptFile] = useState(null);
+  const [submittingDeposit, setSubmittingDeposit] = useState(false);
+
+  // Admin balance edit state
+  const [balanceInputs, setBalanceInputs] = useState({});
+  const [updatingAdmin, setUpdatingAdmin] = useState(false);
+
+  const isAdmin =
+    Boolean(session?.user?.email) &&
+    session.user.email.trim().toLowerCase() === ADMIN_EMAIL.toLowerCase();
+
+  const kycStatusUpper = String(kycRecord?.status || '').toUpperCase();
+  const isKycApproved = isAdmin || kycStatusUpper === 'APPROVED';
+  const isKycPending = !isAdmin && kycStatusUpper === 'PENDING';
+
+  const tradeTotal = useMemo(() => {
+    const price = parseFloat(pricePerCoin) || 0;
+    const qty = parseFloat(coinQuantity) || 0;
+    return price * qty;
+  }, [pricePerCoin, coinQuantity]);
+
+  const sideFee = useMemo(() => {
+    return DEFAULT_FEE_USDT * FEE_RATE_SPLIT;
+  }, []);
+
+  const takeOrderTotalUsdt = useMemo(() => {
+    if (!selectedOrderToTake) return 0;
+    const qty = parseFloat(takeQuantity) || 0;
+    return qty * getOrderPrice(selectedOrderToTake);
+  }, [selectedOrderToTake, takeQuantity]);
+
+  useEffect(() => {
+    let mounted = true;
+
+    supabase.auth.getSession().then(({ data }) => {
+      if (mounted) {
+        const nextSess = data.session ?? null;
+        setSession(nextSess);
+        if (nextSess?.user) {
+          checkPasswordSetupNeeded(nextSess.user);
+        }
+      }
+    });
+
+    const { data: authListener } = supabase.auth.onAuthStateChange((event, nextSession) => {
+      if (mounted) {
+        setSession(nextSession ?? null);
+        if (event === 'PASSWORD_RECOVERY' && nextSession?.user) {
+          setShowSetPasswordModal(true);
+        } else if (nextSession?.user) {
+          checkPasswordSetupNeeded(nextSession.user);
+        } else {
+          setShowSetPasswordModal(false);
+        }
+      }
+    });
+
+    return () => {
+      mounted = false;
+      authListener?.subscription?.unsubscribe();
+    };
+  }, []);
+
+  function checkPasswordSetupNeeded(user) {
+    const hasSetPassword = Boolean(user?.user_metadata?.password_set);
+    if (!hasSetPassword) {
+      setShowSetPasswordModal(true);
+    } else {
+      setShowSetPasswordModal(false);
+    }
+  }
+
+  useEffect(() => {
+    loadExchangeData();
+  }, [session?.user?.id, session?.user?.email, selectedPair]);
+
+  async function uploadProofWithFallback(file, filePath) {
+    const { error: primaryErr } = await supabase.storage
+      .from(STORAGE_BUCKET)
+      .upload(filePath, file, {
+        contentType: file.type,
+        upsert: false,
+      });
+
+    if (!primaryErr) {
+      const { data: pubPrimary } = supabase.storage
+        .from(STORAGE_BUCKET)
+        .getPublicUrl(filePath);
+      return pubPrimary?.publicUrl || null;
+    }
+
+    const { error: fallbackErr } = await supabase.storage
+      .from(FALLBACK_PROOF_BUCKET)
+      .upload(filePath, file, {
+        contentType: file.type,
+        upsert: false,
+      });
+
+    if (fallbackErr) {
+      throw primaryErr;
+    }
+
+    const { data: pubFallback } = supabase.storage
+      .from(FALLBACK_PROOF_BUCKET)
+      .getPublicUrl(filePath);
+    return pubFallback?.publicUrl || null;
+  }
+
+  async function loadExchangeData() {
+    setLoadingData(true);
+    try {
+      const { data: allOpenOrders, error: ordersError } = await supabase
+        .from('orders')
+        .select('*')
+        .order('created_at', { ascending: false });
+
+      if (!ordersError && Array.isArray(allOpenOrders)) {
+        const countsMap = {};
+        INITIAL_PAIRS.forEach((p) => {
+          countsMap[p] = 0;
+        });
+        allOpenOrders.forEach((o) => {
+          const isOpen =
+            String(o.status || 'OPEN').toUpperCase() === 'OPEN' && getOrderQty(o) > 0;
+          if (isOpen && o.pair) {
+            countsMap[o.pair] = (countsMap[o.pair] || 0) + 1;
+          }
+        });
+        setAllPairsOrdersCount(countsMap);
+
+        const pairFiltered = allOpenOrders.filter(
+          (o) => String(o.pair || INITIAL_PAIRS[0]) === selectedPair
+        );
+        setOrders(pairFiltered);
+      } else {
+        setOrders([]);
+        setAllPairsOrdersCount({});
+      }
+
+      if (session?.user?.id) {
+        const isCurrentAdmin =
+          Boolean(session?.user?.email) &&
+          session.user.email.trim().toLowerCase() === ADMIN_EMAIL.toLowerCase();
+
+        const { data: latestKyc } = await supabase
+          .from('kyc_verifications')
+          .select('*')
+          .eq('user_id', session.user.id)
+          .order('created_at', { ascending: false })
+          .limit(1)
+          .maybeSingle();
+
+        setKycRecord(latestKyc || null);
+        if (latestKyc?.full_name) setKycFullName(latestKyc.full_name);
+        if (latestKyc?.id_number) setKycIdNumber(latestKyc.id_number);
+
+        const st = String(latestKyc?.status || '').toUpperCase();
+        const passwordAlreadySet = Boolean(session?.user?.user_metadata?.password_set);
+
+        if (isCurrentAdmin || st === 'APPROVED') {
+          setShowKycPopup(false);
+        } else if (!latestKyc && passwordAlreadySet) {
+          setShowKycPopup(true);
+        } else if (st === 'REJECTED') {
+          setShowKycPopup(true);
+        }
+
+        const userProfile = await fetchUserBalanceRecord(
+          session.user.id,
+          session.user.email
+        );
+
+        if (userProfile) {
+          const bal =
+            Number(
+              userProfile.available_balance ??
+                userProfile.balance ??
+                userProfile.usdt_balance ??
+                0
+            ) || 0;
+          setAvailableBalance(bal);
+        } else {
+          setAvailableBalance(0);
+        }
+
+        const { data: matchedTrades } = await supabase
+          .from('trades')
+          .select('*')
+          .or(`buyer_id.eq.${session.user.id},seller_id.eq.${session.user.id}`)
+          .order('created_at', { ascending: false });
+
+        const { data: userOrders } = await supabase
+          .from('orders')
+          .select('*')
+          .or(
+            `user_id.eq.${session.user.id},creator_id.eq.${session.user.id},buyer_id.eq.${session.user.id},seller_id.eq.${session.user.id}`
+          )
+          .order('created_at', { ascending: false });
+
+        const combinedList = [];
+        if (Array.isArray(matchedTrades)) {
+          matchedTrades.forEach((t) =>
+            combinedList.push({ ...t, _recordType: 'MATCHED_TRADE' })
+          );
+        }
+        if (Array.isArray(userOrders)) {
+          userOrders.forEach((o) =>
+            combinedList.push({ ...o, _recordType: 'ORDER_LISTING' })
+          );
+        }
+        setTrades(combinedList);
+
+        const nextHashes = {};
+        if (Array.isArray(matchedTrades)) {
+          matchedTrades.forEach((t) => {
+            if (t.tx_hash) nextHashes[t.id] = t.tx_hash;
+          });
+        }
+        setTradeHashInputs((prev) => ({ ...nextHashes, ...prev }));
+
+        if (isCurrentAdmin) {
+          const { data: depRows } = await supabase
+            .from('deposits')
+            .select('*')
+            .order('created_at', { ascending: false });
+
+          setPendingDeposits(Array.isArray(depRows) ? depRows : []);
+
+          const { data: tradesAll } = await supabase
+            .from('trades')
+            .select('*')
+            .order('created_at', { ascending: false });
+
+          setAllTradesAdmin(Array.isArray(tradesAll) ? tradesAll : []);
+
+          const { data: kycAll } = await supabase
+            .from('kyc_verifications')
+            .select('*')
+            .order('created_at', { ascending: false });
+
+          setKycSubmissionsAdmin(Array.isArray(kycAll) ? kycAll : []);
+
+          const { data: appUsersRows } = await supabase
+            .from('app_users')
+            .select('*')
+            .order('created_at', { ascending: false });
+
+          if (Array.isArray(appUsersRows)) {
+            setUsersList(appUsersRows);
+            const nextMap = {};
+            appUsersRows.forEach((u) => {
+              const rowKey = u.id;
+              if (rowKey) {
+                nextMap[rowKey] = String(
+                  u.available_balance ?? u.balance ?? u.usdt_balance ?? 0
+                );
+              }
+            });
+            setBalanceInputs(nextMap);
+          } else {
+            setUsersList([]);
+          }
+        } else {
+          setPendingDeposits([]);
+          setAllTradesAdmin([]);
+          setKycSubmissionsAdmin([]);
+          setUsersList([]);
+        }
+      } else {
+        setShowKycPopup(false);
+        setShowSetPasswordModal(false);
+        setKycRecord(null);
+        setAvailableBalance(0);
+        setTrades([]);
+        setAllTradesAdmin([]);
+        setPendingDeposits([]);
+        setKycSubmissionsAdmin([]);
+        setUsersList([]);
+      }
+    } catch (err) {
+      setStatusBanner({
+        type: 'error',
+        text: err?.message || 'Unable to load data from Supabase.',
+      });
+    } finally {
+      setLoadingData(false);
+    }
+  }
+
+  async function handlePasswordSignIn(e) {
+    e.preventDefault();
+    setAuthMessage('');
+    if (!authEmail.trim() || !authPassword) {
+      setAuthMessage('Enter both email and password.');
+      return;
+    }
+
+    setAuthBusy(true);
+    try {
+      const { data, error } = await supabase.auth.signInWithPassword({
+        email: authEmail.trim(),
+        password: authPassword,
+      });
+
+      if (error) {
+        setAuthMessage(error.message);
+      } else if (data?.user) {
+        await supabase.auth.updateUser({ data: { password_set: true } });
+        setAuthPassword('');
+        setAuthMessage('Signed in successfully.');
+      }
+    } finally {
+      setAuthBusy(false);
+    }
+  }
+
+  async function handlePasswordSignUp(e) {
+    e.preventDefault();
+    setAuthMessage('');
+    if (!authEmail.trim() || !authPassword || authPassword.length < 6) {
+      setAuthMessage('Enter a valid email and a password of at least 6 characters.');
+      return;
+    }
+
+    setAuthBusy(true);
+    try {
+      const { data, error } = await supabase.auth.signUp({
+        email: authEmail.trim(),
+        password: authPassword,
+        options: {
+          data: { password_set: true },
+        },
+      });
+
+      if (error) {
+        setAuthMessage(error.message);
+      } else if (data?.session) {
+        setAuthPassword('');
+        setAuthMessage('Account created and signed in.');
+      } else {
+        setAuthMessage(
+          'Account created. If email confirmation is ON in Supabase, turn Confirm email OFF in Supabase Auth settings to log in immediately.'
+        );
+      }
+    } finally {
+      setAuthBusy(false);
+    }
+  }
+
+  async function handleEmailOtpSignUp(e) {
+    e.preventDefault();
+    setAuthMessage('');
+    if (!authEmail.trim()) {
+      setAuthMessage('Enter your email address first.');
+      return;
+    }
+
+    setAuthBusy(true);
+    try {
+      const { error } = await supabase.auth.signInWithOtp({
+        email: authEmail.trim(),
+        options: {
+          emailRedirectTo: window.location.origin,
+        },
+      });
+
+      if (error) {
+        setAuthMessage(error.message);
+      } else {
+        setAuthMessage(
+          'Email verification link sent. Open it to sign in and set your password.'
+        );
+      }
+    } finally {
+      setAuthBusy(false);
+    }
+  }
+
+  async function handleForgotPassword() {
+    setAuthMessage('');
+    if (!authEmail.trim()) {
+      setAuthMessage('Enter your email above, then click Forgot Password.');
+      return;
+    }
+
+    setAuthBusy(true);
+    try {
+      const { error } = await supabase.auth.resetPasswordForEmail(authEmail.trim(), {
+        redirectTo: window.location.origin,
+      });
+
+      if (error) {
+        setAuthMessage(error.message);
+      } else {
+        setAuthMessage('Password reset email sent. Check your inbox or spam folder.');
+      }
+    } finally {
+      setAuthBusy(false);
+    }
+  }
+
+  async function handleSaveNewPassword(e) {
+    e.preventDefault();
+    if (!newPassword || newPassword.length < 6) {
+      setStatusBanner({
+        type: 'error',
+        text: 'Password must be at least 6 characters long.',
+      });
+      return;
+    }
+
+    if (newPassword !== confirmPassword) {
+      setStatusBanner({
+        type: 'error',
+        text: 'Password and confirm password do not match.',
+      });
+      return;
+    }
+
+    setSavingPassword(true);
+    setStatusBanner(null);
+
+    try {
+      const { data, error } = await supabase.auth.updateUser({
+        password: newPassword,
+        data: { password_set: true },
+      });
+
+      if (error) throw error;
+
+      setNewPassword('');
+      setConfirmPassword('');
+      setShowSetPasswordModal(false);
+      setStatusBanner({
+        type: 'success',
+        text: 'Password set! Next time you can log in directly with your email and password.',
+      });
+
+      const currentEmail = data?.user?.email || session?.user?.email || '';
+      const isCurrentAdmin =
+        Boolean(currentEmail) &&
+        currentEmail.trim().toLowerCase() === ADMIN_EMAIL.toLowerCase();
+      if (!isCurrentAdmin && String(kycRecord?.status || '').toUpperCase() !== 'APPROVED') {
+        setShowKycPopup(true);
+      }
+    } catch (err) {
+      setStatusBanner({
+        type: 'error',
+        text: err?.message || 'Failed to save password.',
+      });
+    } finally {
+      setSavingPassword(false);
+    }
+  }
+
+  async function handleSignOut() {
+    await supabase.auth.signOut();
+    if (activeTab === 'admin') {
+      setActiveTab('order_book');
+    }
+    setShowKycPopup(false);
+    setShowSetPasswordModal(false);
+    setStatusBanner(null);
+  }
+
+  async function uploadKycImage(file, tag) {
+    const ext = file.name.split('.').pop()?.toLowerCase() || 'jpg';
+    const filePath = `${session.user.id}/${tag}_${Date.now()}.${ext}`;
+
+    let bucketUsed = KYC_BUCKET;
+    let { error: upErr } = await supabase.storage
+      .from(KYC_BUCKET)
+      .upload(filePath, file, {
+        contentType: file.type,
+        upsert: false,
+      });
+
+    if (upErr) {
+      bucketUsed = FALLBACK_PROOF_BUCKET;
+      const fallbackRes = await supabase.storage
+        .from(FALLBACK_PROOF_BUCKET)
+        .upload(`kyc/${filePath}`, file, {
+          contentType: file.type,
+          upsert: false,
+        });
+      if (fallbackRes.error) throw fallbackRes.error;
+      const { data: pubFallback } = supabase.storage
+        .from(FALLBACK_PROOF_BUCKET)
+        .getPublicUrl(`kyc/${filePath}`);
+      return pubFallback?.publicUrl || `kyc/${filePath}`;
+    }
+
+    const { data: signedData } = await supabase.storage
+      .from(bucketUsed)
+      .createSignedUrl(filePath, 60 * 60 * 24 * 30);
+
+    return signedData?.signedUrl || filePath;
+  }
+
+  async function handleSubmitKyc(e) {
+    e.preventDefault();
+    if (!session?.user?.id) return;
+
+    if (!kycFullName.trim() || !kycIdNumber.trim()) {
+      setStatusBanner({
+        type: 'error',
+        text: 'Please enter your full name and National ID number.',
+      });
+      return;
+    }
+
+    if (!frontIdFile || !backIdFile || !selfieFile) {
+      setStatusBanner({
+        type: 'error',
+        text: 'Please select ID card front, ID card back, and a selfie.',
+      });
+      return;
+    }
+
+    setSubmittingKyc(true);
+    setStatusBanner(null);
+
+    try {
+      const [frontUrl, backUrl, selfieUrl] = await Promise.all([
+        uploadKycImage(frontIdFile, 'id_front'),
+        uploadKycImage(backIdFile, 'id_back'),
+        uploadKycImage(selfieFile, 'selfie'),
+      ]);
+
+      const { error: insErr } = await supabase.from('kyc_verifications').insert([
+        {
+          id: generateUuid(),
+          user_id: session.user.id,
+          user_email: session.user.email || '',
+          full_name: kycFullName.trim(),
+          id_number: kycIdNumber.trim(),
+          front_id_url: frontUrl,
+          back_id_url: backUrl,
+          selfie_url: selfieUrl,
+          status: 'PENDING',
+        },
+      ]);
+
+      if (insErr) throw insErr;
+
+      setFrontIdFile(null);
+      setBackIdFile(null);
+      setSelfieFile(null);
+      setShowKycPopup(false);
+      setStatusBanner({
+        type: 'success',
+        text: 'KYC Submitted — Waiting for Admin Approval. Trades remain locked until approved.',
+      });
+      await loadExchangeData();
+    } catch (err) {
+      setStatusBanner({
+        type: 'error',
+        text: err?.message || 'Failed to submit KYC documents.',
+      });
+    } finally {
+      setSubmittingKyc(false);
+    }
+  }
+
+  async function handleAdminKycAction(kycItem, nextStatus) {
+    if (!isAdmin) return;
+    setUpdatingAdmin(true);
+    setStatusBanner(null);
+
+    try {
+      const { error } = await supabase
+        .from('kyc_verifications')
+        .update({
+          status: nextStatus,
+          updated_at: new Date().toISOString(),
+        })
+        .eq('id', kycItem.id);
+
+      if (error) throw error;
+
+      setStatusBanner({
+        type: 'success',
+        text: `KYC marked as ${nextStatus} for ${kycItem.user_email || kycItem.user_id}.`,
+      });
+      await loadExchangeData();
+    } catch (err) {
+      setStatusBanner({
+        type: 'error',
+        text: err?.message || 'Failed to update KYC status.',
+      });
+    } finally {
+      setUpdatingAdmin(false);
+    }
+  }
+
+  async function handlePostOrder(e) {
+    e.preventDefault();
+    if (!session?.user?.id) {
+      setStatusBanner({
+        type: 'error',
+        text: 'Please sign in before posting an order.',
+      });
+      return;
+    }
+
+    if (!isKycApproved) {
+      setShowKycPopup(true);
+      setStatusBanner({
+        type: 'error',
+        text: isKycPending
+          ? 'KYC is pending admin approval. Trades unlock once approved.'
+          : 'Complete ID card (front & back) and selfie verification first to activate trades.',
+      });
+      return;
+    }
+
+    const price = parseFloat(pricePerCoin);
+    const qty = parseFloat(coinQuantity);
+
+    if (!price || price <= 0 || !qty || qty <= 0 || !receivingWallet.trim()) {
+      setStatusBanner({
+        type: 'error',
+        text: 'Enter a valid price, coin quantity, and receiving wallet address.',
+      });
+      return;
+    }
+
+    setSubmittingOrder(true);
+    setStatusBanner(null);
+
+    try {
+      const computedTotal =
+        orderSide === 'buy'
+          ? Number((price * qty + sideFee).toFixed(4))
+          : Number(Math.max(price * qty - sideFee, 0).toFixed(4));
+
+      const { error } = await supabase.from('orders').insert([
+        {
+          id: generateUuid(),
+          user_id: session.user.id,
+          creator_id: session.user.id,
+          creator_name: session.user.email || '',
+          buyer_id: orderSide === 'buy' ? session.user.id : null,
+          buyer_name: orderSide === 'buy' ? session.user.email || '' : null,
+          seller_id: orderSide === 'sell' ? session.user.id : null,
+          seller_name: orderSide === 'sell' ? session.user.email || '' : null,
+          type: orderSide,
+          side: orderSide,
+          pair: selectedPair,
+          price_per_coin: price,
+          price: price,
+          coin_quantity: qty,
+          coin_amount: qty,
+          filled_quantity: 0,
+          total_usdt: computedTotal,
+          receiving_wallet: receivingWallet.trim(),
+          status: 'OPEN',
+        },
+      ]);
+
+      if (error) throw error;
+
+      setPricePerCoin('');
+      setCoinQuantity('');
+      setReceivingWallet('');
+      setStatusBanner({
+        type: 'success',
+        text: `${orderSide === 'buy' ? 'Buy' : 'Sell'} order posted for ${selectedPair}.`,
+      });
+      await loadExchangeData();
+    } catch (err) {
+      setStatusBanner({
+        type: 'error',
+        text: err?.message || 'Failed to post order.',
+      });
+    } finally {
+      setSubmittingOrder(false);
+    }
+  }
+
+  function openTakeOrderModal(ord) {
+    if (!session?.user?.id) {
+      setStatusBanner({
+        type: 'error',
+        text: 'Please sign in first to take an order.',
+      });
+      return;
+    }
+
+    if (!isKycApproved) {
+      setShowKycPopup(true);
+      setStatusBanner({
+        type: 'error',
+        text: isKycPending
+          ? 'KYC is pending admin approval. Trades unlock once approved.'
+          : 'ID verification (Front, Back & Selfie) is required before taking trades.',
+      });
+      return;
+    }
+
+    const maxQty = getOrderQty(ord);
+    setSelectedOrderToTake(ord);
+    setTakeQuantity(maxQty > 0 ? String(maxQty) : '');
+    setStatusBanner(null);
+  }
+
+  async function handleConfirmTakeOrder(e) {
+    e.preventDefault();
+    if (!selectedOrderToTake) return;
+
+    if (!session?.user?.id || !isKycApproved) {
+      setShowKycPopup(true);
+      setStatusBanner({
+        type: 'error',
+        text: isKycPending
+          ? 'KYC is pending admin approval.'
+          : 'Approved KYC (ID front, back & selfie) is required to activate trades.',
+      });
+      return;
+    }
+
+    const availableQty = getOrderQty(selectedOrderToTake);
+    const priceVal = getOrderPrice(selectedOrderToTake);
+    const requestedQty = parseFloat(takeQuantity);
+
+    if (!requestedQty || requestedQty <= 0 || requestedQty > availableQty) {
+      setStatusBanner({
+        type: 'error',
+        text: `Enter a valid quantity between 0 and ${availableQty}.`,
+      });
+      return;
+    }
+
+    const orderSideVal = String(
+      selectedOrderToTake.type || selectedOrderToTake.side || 'buy'
+    ).toLowerCase();
+    const takenUsdt = Number((requestedQty * priceVal).toFixed(4));
+
+    if (!isAdmin && orderSideVal === 'buy' && availableBalance < takenUsdt) {
+      setStatusBanner({
+        type: 'error',
+        text: `Low balance: Selected order amount is ${takenUsdt.toFixed(
+          2
+        )} USDT, which exceeds your available balance (${availableBalance.toFixed(
+          2
+        )} USDT). Please select ${availableBalance.toFixed(2)} USDT or less.`,
+      });
+      return;
+    }
+
+    setTakingOrder(true);
+    setStatusBanner(null);
+
+    try {
+      const remainingQty = Number((availableQty - requestedQty).toFixed(6));
+      const isFullFill = remainingQty <= 0.000001;
+      const nextStatus = isFullFill ? 'FILLED' : 'OPEN';
+      const nextQty = isFullFill ? 0 : remainingQty;
+      const nextTotalUsdt = Number((nextQty * priceVal).toFixed(4));
+
+      const nextBuyerId =
+        orderSideVal === 'buy'
+          ? selectedOrderToTake.buyer_id || selectedOrderToTake.user_id || null
+          : session.user.id;
+      const nextSellerId =
+        orderSideVal === 'sell'
+          ? selectedOrderToTake.seller_id || selectedOrderToTake.user_id || null
+          : session.user.id;
+
+      const { error: updateOrderError } = await supabase
+        .from('orders')
+        .update({
+          coin_quantity: nextQty,
+          coin_amount: nextQty,
+          filled_quantity: Number(
+            ((Number(selectedOrderToTake.filled_quantity) || 0) + requestedQty).toFixed(6)
+          ),
+          total_usdt: nextTotalUsdt,
+          status: nextStatus,
+          buyer_id: nextBuyerId,
+          seller_id: nextSellerId,
+        })
+        .eq('id', selectedOrderToTake.id);
+
+      if (updateOrderError) throw updateOrderError;
+
+      const { error: tradeInsertError } = await supabase.from('trades').insert([
+        {
+          id: generateUuid(),
+          order_id: selectedOrderToTake.id,
+          pair: selectedOrderToTake.pair || selectedPair,
+          side: orderSideVal,
+          buyer_id: nextBuyerId,
+          seller_id: nextSellerId,
+          price_per_coin: priceVal,
+          quantity: requestedQty,
+          total_usdt: takenUsdt,
+          seller_sent: false,
+          buyer_confirmed: false,
+          status: 'AWAITING_PAYMENT',
+        },
+      ]);
+
+      if (tradeInsertError) throw tradeInsertError;
+
+      setSelectedOrderToTake(null);
+      setTakeQuantity('');
+      setActiveTab('active_trades');
+      setStatusBanner({
+        type: 'success',
+        text: `Trade created for ${requestedQty} ${
+          (selectedOrderToTake.pair || selectedPair).split('/')[0]
+        } (${selectedOrderToTake.pair || selectedPair}).`,
+      });
+      await loadExchangeData();
+    } catch (err) {
+      setStatusBanner({
+        type: 'error',
+        text: err?.message || 'Failed to accept order quantity.',
+      });
+    } finally {
+      setTakingOrder(false);
+    }
+  }
+
+  async function handleSubmitTradeProof(tr) {
+    if (!session?.user?.id || !isKycApproved) return;
+    const hashVal = (tradeHashInputs[tr.id] || '').trim();
+    const fileVal = tradeProofFiles[tr.id] || null;
+
+    if (!hashVal && !fileVal) {
+      setStatusBanner({
+        type: 'error',
+        text: 'Enter a Transaction Hash / Reference or upload a screenshot proof.',
+      });
+      return;
+    }
+
+    setSubmittingTradeAction(tr.id);
+    setStatusBanner(null);
+
+    try {
+      let uploadedUrl = tr.proof_url || null;
+
+      if (fileVal) {
+        const ext = fileVal.name.split('.').pop()?.toLowerCase() || 'png';
+        const path = `trade-proofs/${session.user.id}/${tr.id}_${Date.now()}.${ext}`;
+        uploadedUrl = (await uploadProofWithFallback(fileVal, path)) || uploadedUrl;
+      }
+
+      const { error: updErr } = await supabase
+        .from('trades')
+        .update({
+          tx_hash: hashVal || tr.tx_hash || null,
+          proof_url: uploadedUrl,
+          seller_sent: true,
+          status: 'SENT_AWAITING_BUYER',
+          updated_at: new Date().toISOString(),
+        })
+        .eq('id', tr.id);
+
+      if (updErr) throw updErr;
+
+      setTradeProofFiles((prev) => ({ ...prev, [tr.id]: null }));
+      setStatusBanner({
+        type: 'success',
+        text: 'Hash / screenshot proof submitted. Waiting for buyer confirmation.',
+      });
+      await loadExchangeData();
+    } catch (err) {
+      setStatusBanner({
+        type: 'error',
+        text: err?.message || 'Failed to submit proof.',
+      });
+    } finally {
+      setSubmittingTradeAction(null);
+    }
+  }
+
+  async function handleBuyerConfirmTrade(tr) {
+    if (!session?.user?.id || !isKycApproved) return;
+    setSubmittingTradeAction(tr.id);
+    setStatusBanner(null);
+
+    try {
+      const { error } = await supabase
+        .from('trades')
+        .update({
+          buyer_confirmed: true,
+          status: 'COMPLETED',
+          updated_at: new Date().toISOString(),
+        })
+        .eq('id', tr.id);
+
+      if (error) throw error;
+
+      setStatusBanner({
+        type: 'success',
+        text: 'Trade confirmed and marked COMPLETED.',
+      });
+      await loadExchangeData();
+    } catch (err) {
+      setStatusBanner({
+        type: 'error',
+        text: err?.message || 'Failed to confirm trade.',
+      });
+    } finally {
+      setSubmittingTradeAction(null);
+    }
+  }
+
+  async function handleRaiseDispute(tr) {
+    if (!session?.user?.id || !isKycApproved) return;
+    const reason = (disputeReasonInputs[tr.id] || '').trim();
+    if (!reason) {
+      setStatusBanner({
+        type: 'error',
+        text: 'Please enter the reason for raising a dispute.',
+      });
+      return;
+    }
+
+    setSubmittingTradeAction(tr.id);
+    setStatusBanner(null);
+
+    try {
+      const { error } = await supabase
+        .from('trades')
+        .update({
+          status: 'DISPUTED',
+          dispute_reason: reason,
+          updated_at: new Date().toISOString(),
+        })
+        .eq('id', tr.id);
+
+      if (error) throw error;
+
+      setDisputeBoxOpen((prev) => ({ ...prev, [tr.id]: false }));
+      setStatusBanner({
+        type: 'success',
+        text: 'Dispute raised. Admin can now review this trade in the Admin tab.',
+      });
+      await loadExchangeData();
+    } catch (err) {
+      setStatusBanner({
+        type: 'error',
+        text: err?.message || 'Failed to raise dispute.',
+      });
+    } finally {
+      setSubmittingTradeAction(null);
+    }
+  }
+
+  async function handleAdminResolveTrade(tradeId, nextStatus) {
+    if (!isAdmin) return;
+    setUpdatingAdmin(true);
+    setStatusBanner(null);
+
+    try {
+      const { error } = await supabase
+        .from('trades')
+        .update({
+          status: nextStatus,
+          buyer_confirmed: nextStatus === 'COMPLETED' ? true : false,
+          updated_at: new Date().toISOString(),
+        })
+        .eq('id', tradeId);
+
+      if (error) throw error;
+
+      setStatusBanner({
+        type: 'success',
+        text: `Trade updated to ${nextStatus}.`,
+      });
+      await loadExchangeData();
+    } catch (err) {
+      setStatusBanner({
+        type: 'error',
+        text: err?.message || 'Failed to update trade status.',
+      });
+    } finally {
+      setUpdatingAdmin(false);
+    }
+  }
+
+  async function handleCopyAddress(address) {
+    try {
+      await navigator.clipboard.writeText(address);
+      setStatusBanner({
+        type: 'success',
+        text: 'Wallet address copied.',
+      });
+    } catch {
+      setStatusBanner({
+        type: 'error',
+        text: 'Could not copy address automatically.',
+      });
+    }
+  }
+
+  async function handleSubmitDeposit(e) {
+    e.preventDefault();
+    if (!session?.user?.id) {
+      setStatusBanner({
+        type: 'error',
+        text: 'Please sign in before submitting a deposit.',
+      });
+      return;
+    }
+
+    const amount = parseFloat(depositAmount);
+    if (!amount || amount <= 0 || !txReference.trim()) {
+      setStatusBanner({
+        type: 'error',
+        text: 'Enter a valid USDT amount and transaction reference.',
+      });
+      return;
+    }
+
+    setSubmittingDeposit(true);
+    setStatusBanner(null);
+
+    try {
+      let proofUrl = null;
+
+      if (receiptFile) {
+        const ext = receiptFile.name.split('.').pop()?.toLowerCase() || 'png';
+        const filePath = `${session.user.id}/${Date.now()}.${ext}`;
+        proofUrl = await uploadProofWithFallback(receiptFile, filePath);
+      }
+
+      const computedUserName =
+        session.user.user_metadata?.full_name ||
+        (session.user.email ? session.user.email.split('@')[0] : 'User');
+
+      const refVal = txReference.trim();
+
+      await insertWithFallback('deposits', {
+        id: generateUuid(),
+        user_id: session.user.id,
+        user_email: session.user.email,
+        user_name: computedUserName,
+        amount: amount,
+        amount_usdt: amount,
+        hash_id: refVal,
+        tx_reference: refVal,
+        wallet_address: DEPOSIT_ADDRESS,
+        proof_url: proofUrl,
+        status: 'PENDING',
+        created_at: new Date().toISOString(),
+      });
+
+      setDepositAmount('');
+      setTxReference('');
+      setReceiptFile(null);
+      setStatusBanner({
+        type: 'success',
+        text: 'Deposit submitted for review.',
+      });
+      await loadExchangeData();
+    } catch (err) {
+      setStatusBanner({
+        type: 'error',
+        text: err?.message || 'Failed to submit deposit.',
+      });
+    } finally {
+      setSubmittingDeposit(false);
+    }
+  }
+
+  async function handleAdminDepositAction(dep, nextStatus) {
+    if (!isAdmin) return;
+    const normalizedNext = String(nextStatus || '').toUpperCase();
+    const effectiveCurrent = String(
+      depositStatusOverrides[dep.id] || dep.status || 'PENDING'
+    ).toUpperCase();
+    if (effectiveCurrent === normalizedNext) return;
+
+    setUpdatingAdmin(true);
+    setStatusBanner(null);
+
+    try {
+      const { data: updatedDepRow, error: depErr } = await supabase
+        .from('deposits')
+        .update({ status: normalizedNext })
+        .eq('id', dep.id)
+        .select()
+        .maybeSingle();
+
+      if (depErr) throw depErr;
+
+      if (!updatedDepRow) {
+        throw new Error(
+          'Deposit update was blocked in Supabase. Check UPDATE policy on public.deposits.'
+        );
+      }
+
+      const finalStatus = String(updatedDepRow.status || normalizedNext).toUpperCase();
+
+      setDepositStatusOverrides((prev) => ({
+        ...prev,
+        [dep.id]: finalStatus,
+      }));
+      setPendingDeposits((prev) =>
+        prev.map((row) =>
+          row.id === dep.id ? { ...updatedDepRow, status: finalStatus } : row
+        )
+      );
+
+      let balanceMsg = '';
+      if (finalStatus === 'APPROVED' && effectiveCurrent !== 'APPROVED') {
+        try {
+          const depositAmt = getDepositAmount(dep);
+          const updatedBal = await addDepositToAppUser(
+            dep.user_id,
+            dep.user_email,
+            dep.user_name,
+            depositAmt
+          );
+          balanceMsg = ` · Added ${depositAmt.toFixed(
+            2
+          )} USDT (New balance: ${updatedBal.toFixed(2)} USDT)`;
+        } catch (balErr) {
+          balanceMsg = ` · Note: Deposit APPROVED, but balance sync warning: ${
+            balErr?.message || 'check app_users'
+          }`;
+        }
+      }
+
+      setStatusBanner({
+        type: 'success',
+        text: `Deposit marked as ${finalStatus}${balanceMsg}.`,
+      });
+      await loadExchangeData();
+    } catch (err) {
+      setStatusBanner({
+        type: 'error',
+        text: err?.message || 'Admin deposit action failed.',
+      });
+    } finally {
+      setUpdatingAdmin(false);
+    }
+  }
+
+  async function handleAdminSaveBalance(userRow) {
+    if (!isAdmin) return;
+    const rowKey = userRow.id;
+    if (!rowKey) return;
+
+    const rawVal = parseFloat(balanceInputs[rowKey]);
+    if (Number.isNaN(rawVal) || rawVal < 0) {
+      setStatusBanner({
+        type: 'error',
+        text: 'Enter a valid non-negative balance.',
+      });
+      return;
+    }
+
+    setUpdatingAdmin(true);
+    setStatusBanner(null);
+
+    try {
+      const balancePayload = {};
+      if ('available_balance' in userRow) balancePayload.available_balance = rawVal;
+      if ('balance' in userRow) balancePayload.balance = rawVal;
+      if ('usdt_balance' in userRow) balancePayload.usdt_balance = rawVal;
+      if (Object.keys(balancePayload).length === 0) {
+        balancePayload.available_balance = rawVal;
+        balancePayload.balance = rawVal;
+        balancePayload.usdt_balance = rawVal;
+      }
+
+      await updateWithFallback('app_users', 'id', rowKey, balancePayload);
+
+      setStatusBanner({
+        type: 'success',
+        text: 'User balance updated.',
+      });
+      await loadExchangeData();
+    } catch (err) {
+      setStatusBanner({
+        type: 'error',
+        text: err?.message || 'Failed to update balance.',
+      });
+    } finally {
+      setUpdatingAdmin(false);
+    }
+  }
+
+  const baseCoin = selectedPair.split('/')[0] || 'COIN';
+  const visibleOpenOrders = orders.filter(
+    (ord) => String(ord.status || 'OPEN').toUpperCase() === 'OPEN' && getOrderQty(ord) > 0
+  );
+
+  const matchedTradeItems = trades.filter((t) => t._recordType === 'MATCHED_TRADE');
+  const orderListingItems = trades.filter((t) => t._recordType === 'ORDER_LISTING');
+
+  return (
+    <div style={styles.page}>
+      {session?.user && showSetPasswordModal && (
+        <div style={styles.modalBackdrop}>
+          <form onSubmit={handleSaveNewPassword} style={styles.modalCard}>
+            <div style={styles.cardHeaderRow}>
+              <div>
+                <div style={styles.kicker}>ACCOUNT SECURITY</div>
+                <h3 style={styles.cardTitle}>Set Your Password</h3>
+              </div>
+              <button
+                type="button"
+                onClick={() => setShowSetPasswordModal(false)}
+                style={styles.secondaryBtn}
+              >
+                Later
+              </button>
+            </div>
+
+            <p style={styles.mutedText}>
+              Set a password once. Next time you can log in directly with your email and
+              password without waiting for an email link.
+            </p>
+
+            <label style={styles.fieldGroup}>
+              <span style={styles.fieldLabel}>New Password</span>
+              <input
+                type="password"
+                placeholder="At least 6 characters"
+                value={newPassword}
+                onChange={(e) => setNewPassword(e.target.value)}
+                style={styles.input}
+              />
+            </label>
+
+            <label style={styles.fieldGroup}>
+              <span style={styles.fieldLabel}>Confirm Password</span>
+              <input
+                type="password"
+                placeholder="Re-enter new password"
+                value={confirmPassword}
+                onChange={(e) => setConfirmPassword(e.target.value)}
+                style={styles.input}
+              />
+            </label>
+
+            <button type="submit" disabled={savingPassword} style={styles.primaryBtn}>
+              {savingPassword ? 'Saving password...' : 'Save Password & Continue'}
+            </button>
+          </form>
+        </div>
+      )}
+
+      {session?.user && !isAdmin && !showSetPasswordModal && showKycPopup && (
+        <div style={styles.modalBackdrop}>
+          {isKycPending ? (
+            <div style={styles.modalCard}>
+              <div style={styles.cardHeaderRow}>
+                <div>
+                  <div style={styles.kicker}>KYC STATUS</div>
+                  <h3 style={styles.cardTitle}>Waiting for Admin Approval</h3>
+                </div>
+                <button
+                  type="button"
+                  onClick={() => setShowKycPopup(false)}
+                  style={styles.secondaryBtn}
+                >
+                  Close
+                </button>
+              </div>
+
+              <p style={styles.mutedText}>
+                Your KYC documents have already been submitted and are currently{' '}
+                <strong>PENDING</strong> admin review. You do not need to upload again unless
+                rejected.
+              </p>
+
+              <div style={styles.summaryBox}>
+                <div style={styles.summaryRow}>
+                  <span>Applicant</span>
+                  <strong>{kycRecord?.full_name || '—'}</strong>
+                </div>
+                <div style={styles.summaryRow}>
+                  <span>ID Number</span>
+                  <strong>{kycRecord?.id_number || '—'}</strong>
+                </div>
+                <div style={styles.summaryRow}>
+                  <span>Status</span>
+                  <strong>PENDING APPROVAL</strong>
+                </div>
+              </div>
+
+              <button
+                type="button"
+                onClick={() => setShowKycPopup(false)}
+                style={styles.primaryBtn}
+              >
+                OK, Got It
+              </button>
+            </div>
+          ) : (
+            <form onSubmit={handleSubmitKyc} style={styles.modalCard}>
+              <div style={styles.cardHeaderRow}>
+                <div>
+                  <div style={styles.kicker}>IDENTITY VERIFICATION REQUIRED</div>
+                  <h3 style={styles.cardTitle}>Complete KYC to Activate Trades</h3>
+                </div>
+                <button
+                  type="button"
+                  onClick={() => setShowKycPopup(false)}
+                  style={styles.secondaryBtn}
+                >
+                  Close
+                </button>
+              </div>
+
+              <p style={styles.mutedText}>
+                Upload National ID Card Front, Back, and Selfie. Your trades stay locked until
+                Admin approves your KYC.
+              </p>
+
+              {kycStatusUpper === 'REJECTED' && (
+                <div style={styles.bannerError}>
+                  Previous KYC was REJECTED. Please submit clear ID & selfie images again.
+                </div>
+              )}
+
+              <label style={styles.fieldGroup}>
+                <span style={styles.fieldLabel}>Full Name (as on ID Card)</span>
+                <input
+                  type="text"
+                  placeholder="Enter full legal name"
+                  value={kycFullName}
+                  onChange={(e) => setKycFullName(e.target.value)}
+                  style={styles.input}
+                />
+              </label>
+
+              <label style={styles.fieldGroup}>
+                <span style={styles.fieldLabel}>National ID Card Number</span>
+                <input
+                  type="text"
+                  placeholder="Enter ID card number"
+                  value={kycIdNumber}
+                  onChange={(e) => setKycIdNumber(e.target.value)}
+                  style={styles.input}
+                />
+              </label>
+
+              <label style={styles.fieldGroup}>
+                <span style={styles.fieldLabel}>National ID Card — Front Photo</span>
+                <input
+                  type="file"
+                  accept="image/*"
+                  onChange={(e) => setFrontIdFile(e.target.files?.[0] || null)}
+                  style={styles.input}
+                />
+              </label>
+
+              <label style={styles.fieldGroup}>
+                <span style={styles.fieldLabel}>National ID Card — Back Photo</span>
+                <input
+                  type="file"
+                  accept="image/*"
+                  onChange={(e) => setBackIdFile(e.target.files?.[0] || null)}
+                  style={styles.input}
+                />
+              </label>
+
+              <label style={styles.fieldGroup}>
+                <span style={styles.fieldLabel}>Live Selfie Photo</span>
+                <input
+                  type="file"
+                  accept="image/*"
+                  capture="user"
+                  onChange={(e) => setSelfieFile(e.target.files?.[0] || null)}
+                  style={styles.input}
+                />
+              </label>
+
+              <button type="submit" disabled={submittingKyc} style={styles.primaryBtn}>
+                {submittingKyc ? 'Uploading KYC documents...' : 'Submit KYC for Approval'}
+              </button>
+            </form>
+          )}
+        </div>
+      )}
+
+      <div style={styles.container}>
+        <div style={styles.authBar}>
+          {session?.user ? (
+            <>
+              <span style={styles.authEmail}>
+                Signed in as {session.user.email} {isAdmin ? '· ADMIN' : ''}
+              </span>
+              <div style={styles.orderActions}>
+                <button
+                  type="button"
+                  onClick={() => setShowSetPasswordModal(true)}
+                  style={styles.secondaryBtn}
+                >
+                  Change Password
+                </button>
+                {!isAdmin && (
+                  <button
+                    type="button"
+                    onClick={() => setShowKycPopup(true)}
+                    style={styles.secondaryBtn}
+                  >
+                    KYC: {kycStatusUpper || 'REQUIRED'}
+                  </button>
+                )}
+                <button type="button" onClick={handleSignOut} style={styles.secondaryBtn}>
+                  Sign Out
+                </button>
+              </div>
+            </>
+          ) : (
+            <div style={styles.authStack}>
+              <div style={styles.authModeRow}>
+                <button
+                  type="button"
+                  onClick={() => {
+                    setAuthMode('password');
+                    setAuthMessage('');
+                  }}
+                  style={{
+                    ...styles.modePill,
+                    ...(authMode === 'password' ? styles.modePillActive : {}),
+                  }}
+                >
+                  Email + Password
+                </button>
+                <button
+                  type="button"
+                  onClick={() => {
+                    setAuthMode('email_link');
+                    setAuthMessage('');
+                  }}
+                  style={{
+                    ...styles.modePill,
+                    ...(authMode === 'email_link' ? styles.modePillActive : {}),
+                  }}
+                >
+                  Email Link Signup
+                </button>
+              </div>
+
+              {authMode === 'password' ? (
+                <form onSubmit={handlePasswordSignIn} style={styles.authForm}>
+                  <input
+                    type="email"
+                    placeholder="Email address"
+                    value={authEmail}
+                    onChange={(e) => setAuthEmail(e.target.value)}
+                    style={styles.inputCompact}
+                  />
+                  <input
+                    type="password"
+                    placeholder="Password"
+                    value={authPassword}
+                    onChange={(e) => setAuthPassword(e.target.value)}
+                    style={styles.inputCompact}
+                  />
+                  <button type="submit" disabled={authBusy} style={styles.primaryBtnCompact}>
+                    {authBusy ? 'Signing in...' : 'Log In'}
+                  </button>
+                  <button
+                    type="button"
+                    disabled={authBusy}
+                    onClick={handlePasswordSignUp}
+                    style={styles.secondaryBtn}
+                  >
+                    Create Account
+                  </button>
+                  <button
+                    type="button"
+                    disabled={authBusy}
+                    onClick={handleForgotPassword}
+                    style={styles.secondaryBtn}
+                  >
+                    Forgot Password
+                  </button>
+                </form>
+              ) : (
+                <form onSubmit={handleEmailOtpSignUp} style={styles.authForm}>
+                  <input
+                    type="email"
+                    placeholder="Enter email for first-time signup link"
+                    value={authEmail}
+                    onChange={(e) => setAuthEmail(e.target.value)}
+                    style={styles.inputCompact}
+                  />
+                  <button type="submit" disabled={authBusy} style={styles.primaryBtnCompact}>
+                    {authBusy ? 'Sending...' : 'Send Signup Link'}
+                  </button>
+                </form>
+              )}
+
+              {authMessage && <span style={styles.helperText}>{authMessage}</span>}
+            </div>
+          )}
+        </div>
+
+        {session?.user && !isKycApproved && (
+          <div style={styles.kycLockBanner}>
+            <div>
+              {isKycPending ? (
+                <>
+                  <strong>Waiting for Admin Approval (KYC PENDING):</strong> Documents submitted.
+                  Trading unlocks after Admin approval.
+                </>
+              ) : (
+                <>
+                  <strong>Trades Locked — KYC {kycStatusUpper || 'REQUIRED'}:</strong> Upload
+                  National ID Front, Back, and Selfie to activate trading.
+                </>
+              )}
+            </div>
+            <button
+              type="button"
+              onClick={() => setShowKycPopup(true)}
+              style={styles.takeBtn}
+            >
+              {isKycPending ? 'View Status' : 'Open KYC Popup'}
+            </button>
+          </div>
+        )}
+
+        <header style={styles.headerCard}>
+          <div style={styles.brandRow}>
+            <div style={styles.logoBadge}>PX</div>
+            <div>
+              <h1 style={styles.title}>P2P Direct Exchange</h1>
+              <div style={styles.subtitleRow}>
+                <span style={styles.subtitle}>Peer-to-peer trading</span>
+                <span style={styles.statusDot}>● Supabase Connected</span>
+              </div>
+            </div>
+          </div>
+
+          <div style={styles.balanceBox}>
+            <div style={styles.balanceLabel}>AVAILABLE BALANCE</div>
+            <div style={styles.balanceValue}>{availableBalance.toFixed(2)} USDT</div>
+          </div>
+        </header>
+
+        <nav
+          style={{
+            ...styles.tabs,
+            gridTemplateColumns: isAdmin ? 'repeat(4, 1fr)' : 'repeat(3, 1fr)',
+          }}
+        >
+          <button
+            type="button"
+            onClick={() => setActiveTab('order_book')}
+            style={{
+              ...styles.tabBtn,
+              ...(activeTab === 'order_book' ? styles.tabActive : {}),
+            }}
+          >
+            Order book
+          </button>
+          <button
+            type="button"
+            onClick={() => setActiveTab('active_trades')}
+            style={{
+              ...styles.tabBtn,
+              ...(activeTab === 'active_trades' ? styles.tabActive : {}),
+            }}
+          >
+            Active trades
+          </button>
+          <button
+            type="button"
+            onClick={() => setActiveTab('deposits')}
+            style={{
+              ...styles.tabBtn,
+              ...(activeTab === 'deposits' ? styles.tabActive : {}),
+            }}
+          >
+            Deposits
+          </button>
+          {isAdmin && (
+            <button
+              type="button"
+              onClick={() => setActiveTab('admin')}
+              style={{
+                ...styles.tabBtn,
+                ...(activeTab === 'admin' ? styles.tabActive : {}),
+              }}
+            >
+              Admin
+            </button>
+          )}
+        </nav>
+
+        {statusBanner && (
+          <div
+            style={{
+              ...styles.banner,
+              ...(statusBanner.type === 'error' ? styles.bannerError : styles.bannerSuccess),
+            }}
+          >
+            {statusBanner.text}
+          </div>
+        )}
+
+        {activeTab === 'order_book' && (
+          <section style={styles.sectionStack}>
+            <div style={styles.card}>
+              <div style={styles.cardHeaderRow}>
+                <div>
+                  <div style={styles.kicker}>MARKETPLACE</div>
+                  <h2 style={styles.sectionTitle}>Find your next trade</h2>
+                  <p style={styles.mutedText}>
+                    Select any pair to trade full or partial quantity across all pairs.
+                  </p>
+                </div>
+                <div style={styles.statBox}>
+                  <div style={styles.kicker}>OPEN ORDERS</div>
+                  <div style={styles.statNumber}>
+                    {String(visibleOpenOrders.length).padStart(2, '0')}
+                  </div>
+                </div>
+              </div>
+
+              <div style={styles.pairRow}>
+                {INITIAL_PAIRS.map((pair) => {
+                  const pCount = allPairsOrdersCount[pair] ?? 0;
+                  return (
+                    <button
+                      key={pair}
+                      type="button"
+                      onClick={() => {
+                        setSelectedPair(pair);
+                        setSelectedOrderToTake(null);
+                      }}
+                      style={{
+                        ...styles.pairChip,
+                        ...(selectedPair === pair ? styles.pairChipActive : {}),
+                      }}
+                    >
+                      {pair} {pCount > 0 ? `(${pCount})` : ''}
+                    </button>
+                  );
+                })}
+              </div>
+            </div>
+
+            {selectedOrderToTake && (
+              <form onSubmit={handleConfirmTakeOrder} style={styles.takeOrderCard}>
+                <div style={styles.cardHeaderRow}>
+                  <div>
+                    <div style={styles.kicker}>PARTIAL OR FULL FILL</div>
+                    <h3 style={styles.cardTitle}>
+                      {String(
+                        selectedOrderToTake.type || selectedOrderToTake.side || 'BUY'
+                      ).toUpperCase()}{' '}
+                      Order · {selectedOrderToTake.pair || selectedPair}
+                    </h3>
+                  </div>
+                  <button
+                    type="button"
+                    onClick={() => setSelectedOrderToTake(null)}
+                    style={styles.secondaryBtn}
+                  >
+                    Cancel
+                  </button>
+                </div>
+
+                <div style={styles.mutedText}>
+                  Available quantity: <strong>{getOrderQty(selectedOrderToTake)}</strong> · Rate:{' '}
+                  <strong>{getOrderPrice(selectedOrderToTake).toFixed(4)} USDT</strong> · Your
+                  Balance: <strong>{availableBalance.toFixed(2)} USDT</strong>
+                </div>
+
+                <label style={styles.fieldGroup}>
+                  <span style={styles.fieldLabel}>
+                    Quantity to take (Max: {getOrderQty(selectedOrderToTake)})
+                  </span>
+                  <input
+                    type="number"
+                    step="any"
+                    max={getOrderQty(selectedOrderToTake)}
+                    placeholder="Enter partial or full quantity"
+                    value={takeQuantity}
+                    onChange={(e) => setTakeQuantity(e.target.value)}
+                    style={styles.input}
+                  />
+                </label>
+
+                <div style={styles.pairRow}>
+                  {[0.25, 0.5, 1].map((fraction) => {
+                    const maxQ = getOrderQty(selectedOrderToTake);
+                    const preset = Number((maxQ * fraction).toFixed(4));
+                    return (
+                      <button
+                        key={fraction}
+                        type="button"
+                        onClick={() => setTakeQuantity(String(preset))}
+                        style={styles.pairChip}
+                      >
+                        {fraction === 1 ? 'Full (100%)' : `${fraction * 100}% (${preset})`}
+                      </button>
+                    );
+                  })}
+                </div>
+
+                <div style={styles.summaryBox}>
+                  <div style={styles.summaryRow}>
+                    <span>Selected trade total</span>
+                    <strong>{takeOrderTotalUsdt.toFixed(4)} USDT</strong>
+                  </div>
+                </div>
+
+                <button type="submit" disabled={takingOrder} style={styles.primaryBtn}>
+                  {takingOrder ? 'Processing trade...' : 'Confirm & Take Order →'}
+                </button>
+              </form>
+            )}
+
+            <form onSubmit={handlePostOrder} style={styles.card}>
+              <div style={styles.cardHeaderRow}>
+                <div>
+                  <div style={styles.kicker}>CREATE LISTING</div>
+                  <h3 style={styles.cardTitle}>Place an order ({selectedPair})</h3>
+                </div>
+                <div style={styles.sideSwitch}>
+                  <button
+                    type="button"
+                    onClick={() => setOrderSide('buy')}
+                    style={{
+                      ...styles.sideBtn,
+                      ...(orderSide === 'buy' ? styles.buyActive : {}),
+                    }}
+                  >
+                    Buy {baseCoin}
+                  </button>
+                  <button
+                    type="button"
+                    onClick={() => setOrderSide('sell')}
+                    style={{
+                      ...styles.sideBtn,
+                      ...(orderSide === 'sell' ? styles.sellActive : {}),
+                    }}
+                  >
+                    Sell {baseCoin}
+                  </button>
+                </div>
+              </div>
+
+              <div style={styles.twoCol}>
+                <label style={styles.fieldGroup}>
+                  <span style={styles.fieldLabel}>Price per coin</span>
+                  <input
+                    type="number"
+                    step="any"
+                    placeholder="0.00"
+                    value={pricePerCoin}
+                    onChange={(e) => setPricePerCoin(e.target.value)}
+                    style={styles.input}
+                  />
+                  <span style={styles.helperText}>USDT</span>
+                </label>
+
+                <label style={styles.fieldGroup}>
+                  <span style={styles.fieldLabel}>Coin quantity ({baseCoin})</span>
+                  <input
+                    type="number"
+                    step="any"
+                    placeholder="0.00"
+                    value={coinQuantity}
+                    onChange={(e) => setCoinQuantity(e.target.value)}
+                    style={styles.input}
+                  />
+                </label>
+              </div>
+
+              <label style={styles.fieldGroup}>
+                <span style={styles.fieldLabel}>
+                  {orderSide === 'buy' ? 'Receiving coin wallet' : 'Receiving USDT / payment wallet'}
+                </span>
+                <input
+                  type="text"
+                  placeholder="Enter wallet address"
+                  value={receivingWallet}
+                  onChange={(e) => setReceivingWallet(e.target.value)}
+                  style={styles.input}
+                />
+                <span style={styles.helperText}>
+                  Verify recipient wallet address before posting.
+                </span>
+              </label>
+
+              <div style={styles.summaryBox}>
+                <div style={styles.summaryRow}>
+                  <span>Trade total</span>
+                  <strong>{tradeTotal.toFixed(2)} USDT</strong>
+                </div>
+                <div style={styles.summaryRow}>
+                  <span>
+                    {orderSide === 'buy' ? 'Buyer' : 'Seller'} fee (50% buyer / 50% seller)
+                  </span>
+                  <strong>
+                    {orderSide === 'buy' ? '+' : '-'}
+                    {sideFee.toFixed(4)} USDT
+                  </strong>
+                </div>
+                <div style={styles.helperText}>
+                  Current fee: {DEFAULT_FEE_USDT.toFixed(4)} USDT · SPLIT_50_50
+                </div>
+              </div>
+
+              <button
+                type="submit"
+                disabled={submittingOrder}
+                style={{
+                  ...styles.primaryBtn,
+                  ...(orderSide === 'sell' ? styles.sellSubmitBtn : {}),
+                }}
+              >
+                {submittingOrder
+                  ? 'Posting order...'
+                  : orderSide === 'buy'
+                  ? `Post buy order (${baseCoin}) →`
+                  : `Post sell order (${baseCoin}) →`}
+              </button>
+            </form>
+
+            <div style={styles.card}>
+              <div style={styles.cardHeaderRow}>
+                <div>
+                  <div style={styles.kicker}>LOADED FROM SUPABASE</div>
+                  <h3 style={styles.cardTitle}>Open orders ({selectedPair})</h3>
+                </div>
+                <span style={styles.badge}>{visibleOpenOrders.length} open</span>
+              </div>
+
+              {loadingData ? (
+                <p style={styles.mutedText}>Loading orders...</p>
+              ) : visibleOpenOrders.length === 0 ? (
+                <div style={styles.emptyState}>
+                  <div>—</div>
+                  <div style={styles.emptyTitle}>No open orders yet</div>
+                  <div style={styles.mutedText}>
+                    Post a buy or sell order in {selectedPair} to see it appear here.
+                  </div>
+                </div>
+              ) : (
+                <div style={styles.listStack}>
+                  {visibleOpenOrders.map((ord) => {
+                    const sideLabel = String(ord.type || ord.side || 'buy').toUpperCase();
+                    const priceVal = getOrderPrice(ord);
+                    const qtyVal = getOrderQty(ord);
+                    const isOwnOrder =
+                      session?.user?.id &&
+                      (ord.user_id === session.user.id || ord.creator_id === session.user.id);
+
+                    return (
+                      <div key={ord.id} style={styles.orderRowCard}>
+                        <div>
+                          <strong>
+                            {sideLabel} · {ord.pair || selectedPair}
+                          </strong>
+                          <div style={styles.mutedText}>
+                            Price: {priceVal.toFixed(4)} USDT · Available Qty: <strong>{qtyVal}</strong>
+                          </div>
+                        </div>
+                        <div style={styles.orderActions}>
+                          <span style={styles.statusPill}>{ord.status || 'OPEN'}</span>
+                          {!isOwnOrder && (
+                            <button
+                              type="button"
+                              onClick={() => openTakeOrderModal(ord)}
+                              style={styles.takeBtn}
+                            >
+                              {sideLabel === 'BUY' ? 'Sell / Take' : 'Buy / Take'}
+                            </button>
+                          )}
+                        </div>
+                      </div>
+                    );
+                  })}
+                </div>
+              )}
+            </div>
+          </section>
+        )}
+
+        {activeTab === 'active_trades' && (
+          <section style={styles.sectionStack}>
+            <div style={styles.card}>
+              <div style={styles.kicker}>TRADE ACTIVITY & SETTLEMENT</div>
+              <h2 style={styles.sectionTitle}>Active trades</h2>
+              <p style={styles.mutedText}>
+                Submit Tx Hash & screenshot proof, confirm receipt, or raise a dispute across all
+                pairs.
+              </p>
+            </div>
+
+            {!session?.user ? (
+              <div style={styles.card}>
+                <p style={styles.mutedText}>Sign in to view your trades.</p>
+              </div>
+            ) : !isKycApproved ? (
+              <div style={styles.card}>
+                <p style={styles.mutedText}>
+                  {isKycPending
+                    ? 'Your KYC is PENDING admin approval. Trades unlock once Admin approves.'
+                    : 'Your trades are locked until your National ID (Front, Back & Selfie) is approved by Admin.'}
+                </p>
+                <button
+                  type="button"
+                  onClick={() => setShowKycPopup(true)}
+                  style={styles.takeBtn}
+                >
+                  {isKycPending ? 'View Pending Status' : 'Open KYC Popup'}
+                </button>
+              </div>
+            ) : loadingData ? (
+              <div style={styles.card}>
+                <p style={styles.mutedText}>Loading trades...</p>
+              </div>
+            ) : matchedTradeItems.length === 0 && orderListingItems.length === 0 ? (
+              <div style={styles.card}>
+                <p style={styles.mutedText}>No trades found for your account yet.</p>
+              </div>
+            ) : (
+              <>
+                {matchedTradeItems.map((tr) => {
+                  const isBuyer = tr.buyer_id === session.user.id;
+                  const isSeller = tr.seller_id === session.user.id;
+                  const isDisputed = String(tr.status).toUpperCase() === 'DISPUTED';
+                  const isCompleted =
+                    String(tr.status).toUpperCase() === 'COMPLETED' || Boolean(tr.buyer_confirmed);
+
+                  return (
+                    <div key={`trade_${tr.id}`} style={styles.takeOrderCard}>
+                      <div style={styles.cardHeaderRow}>
+                        <div>
+                          <div style={styles.kicker}>
+                            MATCHED TRADE ·{' '}
+                            {isBuyer ? 'YOU ARE BUYER' : isSeller ? 'YOU ARE SELLER' : 'PARTICIPANT'}
+                          </div>
+                          <h3 style={styles.cardTitle}>
+                            {tr.pair || selectedPair} · {Number(tr.quantity || 0)} coins
+                          </h3>
+                        </div>
+                        <span
+                          style={{
+                            ...styles.statusPill,
+                            ...(isDisputed ? styles.disputeBadge : {}),
+                          }}
+                        >
+                          {tr.status || 'AWAITING_PAYMENT'}
+                        </span>
+                      </div>
+
+                      <div style={styles.twoCol}>
+                        <div>
+                          <div style={styles.kicker}>TRADE QUANTITY</div>
+                          <strong>{Number(tr.quantity || 0)}</strong>
+                        </div>
+                        <div>
+                          <div style={styles.kicker}>TRADE AMOUNT</div>
+                          <strong>{Number(tr.total_usdt || 0).toFixed(4)} USDT</strong>
+                        </div>
+                      </div>
+
+                      <div>
+                        <div style={styles.kicker}>SUBMITTED TX HASH / REFERENCE</div>
+                        <div style={styles.monoBox}>{tr.tx_hash || '— Not submitted yet —'}</div>
+                      </div>
+
+                      {tr.proof_url && (
+                        <div>
+                          <div style={styles.kicker}>SCREENSHOT / RECEIPT PROOF</div>
+                          <a
+                            href={tr.proof_url}
+                            target="_blank"
+                            rel="noreferrer"
+                            style={{ color: '#5eead4', fontSize: '13px', fontWeight: 600 }}
+                          >
+                            View uploaded screenshot proof →
+                          </a>
+                        </div>
+                      )}
+
+                      {tr.dispute_reason && (
+                        <div style={styles.bannerError}>
+                          Dispute reason: {tr.dispute_reason}
+                        </div>
+                      )}
+
+                      {!isCompleted && !isDisputed && (
+                        <div style={styles.formStack}>
+                          <label style={styles.fieldGroup}>
+                            <span style={styles.fieldLabel}>Transaction Hash / Reference</span>
+                            <input
+                              type="text"
+                              placeholder="Paste Tx Hash or transfer reference"
+                              value={tradeHashInputs[tr.id] ?? tr.tx_hash ?? ''}
+                              onChange={(e) =>
+                                setTradeHashInputs((prev) => ({
+                                  ...prev,
+                                  [tr.id]: e.target.value,
+                                }))
+                              }
+                              style={styles.input}
+                            />
+                          </label>
+
+                          <label style={styles.fieldGroup}>
+                            <span style={styles.fieldLabel}>Upload Transfer Screenshot</span>
+                            <input
+                              type="file"
+                              accept="image/*"
+                              onChange={(e) =>
+                                setTradeProofFiles((prev) => ({
+                                  ...prev,
+                                  [tr.id]: e.target.files?.[0] || null,
+                                }))
+                              }
+                              style={styles.input}
+                            />
+                          </label>
+
+                          <div style={styles.orderActions}>
+                            <button
+                              type="button"
+                              disabled={submittingTradeAction === tr.id}
+                              onClick={() => handleSubmitTradeProof(tr)}
+                              style={styles.takeBtn}
+                            >
+                              {submittingTradeAction === tr.id
+                                ? 'Saving...'
+                                : 'Submit Hash & Screenshot'}
+                            </button>
+
+                            <button
+                              type="button"
+                              disabled={submittingTradeAction === tr.id}
+                              onClick={() => handleBuyerConfirmTrade(tr)}
+                              style={styles.approveBtn}
+                            >
+                              Confirm & Complete Trade
+                            </button>
+
+                            <button
+                              type="button"
+                              onClick={() =>
+                                setDisputeBoxOpen((prev) => ({
+                                  ...prev,
+                                  [tr.id]: !prev[tr.id],
+                                }))
+                              }
+                              style={styles.rejectBtn}
+                            >
+                              Raise Dispute
+                            </button>
+                          </div>
+                        </div>
+                      )}
+
+                      {disputeBoxOpen[tr.id] && !isCompleted && (
+                        <div style={styles.formStack}>
+                          <label style={styles.fieldGroup}>
+                            <span style={styles.fieldLabel}>Dispute Reason</span>
+                            <input
+                              type="text"
+                              placeholder="Describe issue (e.g., coins not received or wrong amount)"
+                              value={disputeReasonInputs[tr.id] || ''}
+                              onChange={(e) =>
+                                setDisputeReasonInputs((prev) => ({
+                                  ...prev,
+                                  [tr.id]: e.target.value,
+                                }))
+                              }
+                              style={styles.input}
+                            />
+                          </label>
+                          <button
+                            type="button"
+                            disabled={submittingTradeAction === tr.id}
+                            onClick={() => handleRaiseDispute(tr)}
+                            style={styles.rejectBtn}
+                          >
+                            Submit Dispute
+                          </button>
+                        </div>
+                      )}
+                    </div>
+                  );
+                })}
+
+                {orderListingItems.map((ord) => {
+                  const walletAddr = ord.receiving_wallet || DEPOSIT_ADDRESS;
+                  const qtyVal = getOrderQty(ord);
+                  return (
+                    <div key={`ord_${ord.id}`} style={styles.card}>
+                      <div style={styles.cardHeaderRow}>
+                        <div>
+                          <div style={styles.kicker}>
+                            ORDER LISTING · {String(ord.type || ord.side || 'ORDER').toUpperCase()}
+                          </div>
+                          <h3 style={styles.cardTitle}>{ord.pair || selectedPair}</h3>
+                        </div>
+                        <span style={styles.statusPill}>{ord.status || 'OPEN'}</span>
+                      </div>
+
+                      <div style={styles.twoCol}>
+                        <div>
+                          <div style={styles.kicker}>TRADE AMOUNT</div>
+                          <strong>{Number(ord.total_usdt || 0).toFixed(2)} USDT</strong>
+                        </div>
+                        <div>
+                          <div style={styles.kicker}>REMAINING QUANTITY</div>
+                          <strong>{qtyVal.toFixed(4)}</strong>
+                        </div>
+                      </div>
+
+                      <div style={styles.fieldGroup}>
+                        <div style={styles.kicker}>RECEIVING WALLET</div>
+                        <div style={styles.monoBox}>{walletAddr}</div>
+                      </div>
+
+                      <div style={styles.addressCard}>
+                        <div style={styles.kicker}>BEP20 WALLET ADDRESS</div>
+                        <div style={styles.monoText}>{DEPOSIT_ADDRESS}</div>
+                        <button
+                          type="button"
+                          onClick={() => handleCopyAddress(DEPOSIT_ADDRESS)}
+                          style={styles.secondaryBtn}
+                        >
+                          Copy address
+                        </button>
+                      </div>
+                    </div>
+                  );
+                })}
+              </>
+            )}
+          </section>
+        )}
+
+        {activeTab === 'deposits' && (
+          <section style={styles.sectionStack}>
+            <div style={styles.card}>
+              <div style={styles.cardHeaderRow}>
+                <div>
+                  <div style={styles.kicker}>DEPOSITS</div>
+                  <h2 style={styles.sectionTitle}>Submit deposit</h2>
+                  <p style={styles.mutedText}>
+                    Send funds only to the displayed address and submit proof.
+                  </p>
+                </div>
+                <div style={styles.statBox}>
+                  <div style={styles.kicker}>AVAILABLE BALANCE</div>
+                  <div style={styles.balanceValue}>{availableBalance.toFixed(2)}</div>
+                </div>
+              </div>
+            </div>
+
+            <div style={styles.card}>
+              <div style={styles.kicker}>DEPOSIT ADDRESS</div>
+              <h3 style={styles.cardTitle}>Address display</h3>
+              <p style={styles.mutedText}>
+                Send USDT to this address and enter your transfer details.
+              </p>
+
+              <div style={styles.addressCard}>
+                <div style={styles.monoText}>{DEPOSIT_ADDRESS}</div>
+                <button
+                  type="button"
+                  onClick={() => handleCopyAddress(DEPOSIT_ADDRESS)}
+                  style={styles.secondaryBtn}
+                >
+                  Copy address
+                </button>
+              </div>
+
+              <form onSubmit={handleSubmitDeposit} style={styles.formStack}>
+                <label style={styles.fieldGroup}>
+                  <span style={styles.fieldLabel}>Amount</span>
+                  <input
+                    type="number"
+                    step="any"
+                    placeholder="0.00"
+                    value={depositAmount}
+                    onChange={(e) => setDepositAmount(e.target.value)}
+                    style={styles.input}
+                  />
+                  <span style={styles.helperText}>USDT amount</span>
+                </label>
+
+                <label style={styles.fieldGroup}>
+                  <span style={styles.fieldLabel}>Transaction reference</span>
+                  <input
+                    type="text"
+                    placeholder="Enter transaction hash or reference"
+                    value={txReference}
+                    onChange={(e) => setTxReference(e.target.value)}
+                    style={styles.input}
+                  />
+                </label>
+
+                <label style={styles.fieldGroup}>
+                  <span style={styles.fieldLabel}>Deposit receipt</span>
+                  <input
+                    type="file"
+                    accept="image/*"
+                    onChange={(e) => setReceiptFile(e.target.files?.[0] || null)}
+                    style={styles.input}
+                  />
+                  <span style={styles.helperText}>
+                    Image only · up to 5 MB · proof URL saved on submit
+                  </span>
+                </label>
+
+                <button type="submit" disabled={submittingDeposit} style={styles.primaryBtn}>
+                  {submittingDeposit ? 'Submitting deposit...' : 'Submit deposit'}
+                </button>
+              </form>
+            </div>
+          </section>
+        )}
+
+        {activeTab === 'admin' && isAdmin && (
+          <section style={styles.sectionStack}>
+            <div style={styles.card}>
+              <div style={styles.kicker}>ADMIN CONTROL PANEL</div>
+              <h2 style={styles.sectionTitle}>Admin Dashboard</h2>
+              <p style={styles.mutedText}>
+                Approve user KYC (ID front, back & selfie), resolve disputes, approve deposits, and
+                update balances.
+              </p>
+            </div>
+
+            <div style={styles.card}>
+              <div style={styles.kicker}>KYC VERIFICATIONS</div>
+              <h3 style={styles.cardTitle}>ID & Selfie Submissions ({kycSubmissionsAdmin.length})</h3>
+              {kycSubmissionsAdmin.length === 0 ? (
+                <p style={styles.mutedText}>No KYC submissions yet.</p>
+              ) : (
+                <div style={styles.listStack}>
+                  {kycSubmissionsAdmin.map((kycItem) => {
+                    const kycSt = String(kycItem.status || 'PENDING').toUpperCase();
+                    return (
+                      <div key={kycItem.id} style={styles.adminItemCard}>
+                        <div>
+                          <strong>
+                            {kycItem.full_name || 'User'} · ID: {kycItem.id_number || '—'} (
+                            {kycSt})
+                          </strong>
+                          <div style={styles.mutedText}>
+                            Email: {kycItem.user_email || kycItem.user_id}
+                          </div>
+                          <div style={styles.orderActions}>
+                            {kycItem.front_id_url && (
+                              <a
+                                href={kycItem.front_id_url}
+                                target="_blank"
+                                rel="noreferrer"
+                                style={{ color: '#5eead4', fontSize: '12px' }}
+                              >
+                                Front ID
+                              </a>
+                            )}
+                            {kycItem.back_id_url && (
+                              <a
+                                href={kycItem.back_id_url}
+                                target="_blank"
+                                rel="noreferrer"
+                                style={{ color: '#5eead4', fontSize: '12px' }}
+                              >
+                                Back ID
+                              </a>
+                            )}
+                            {kycItem.selfie_url && (
+                              <a
+                                href={kycItem.selfie_url}
+                                target="_blank"
+                                rel="noreferrer"
+                                style={{ color: '#5eead4', fontSize: '12px' }}
+                              >
+                                Selfie
+                              </a>
+                            )}
+                          </div>
+                        </div>
+                        <div style={styles.orderActions}>
+                          {kycSt === 'APPROVED' ? (
+                            <span style={styles.statusPill}>APPROVED</span>
+                          ) : kycSt === 'REJECTED' ? (
+                            <span style={{ ...styles.statusPill, ...styles.disputeBadge }}>
+                              REJECTED
+                            </span>
+                          ) : (
+                            <>
+                              <button
+                                type="button"
+                                disabled={updatingAdmin}
+                                onClick={() => handleAdminKycAction(kycItem, 'APPROVED')}
+                                style={styles.approveBtn}
+                              >
+                                Approve KYC
+                              </button>
+                              <button
+                                type="button"
+                                disabled={updatingAdmin}
+                                onClick={() => handleAdminKycAction(kycItem, 'REJECTED')}
+                                style={styles.rejectBtn}
+                              >
+                                Reject
+                              </button>
+                            </>
+                          )}
+                        </div>
+                      </div>
+                    );
+                  })}
+                </div>
+              )}
+            </div>
+
+            <div style={styles.card}>
+              <div style={styles.kicker}>TRADES & DISPUTES</div>
+              <h3 style={styles.cardTitle}>Matched Trades ({allTradesAdmin.length})</h3>
+              {allTradesAdmin.length === 0 ? (
+                <p style={styles.mutedText}>No matched trades yet.</p>
+              ) : (
+                <div style={styles.listStack}>
+                  {allTradesAdmin.map((tItem) => {
+                    const trSt = String(tItem.status || '').toUpperCase();
+                    const isDone = trSt === 'COMPLETED' || trSt === 'CANCELLED';
+                    return (
+                      <div key={tItem.id} style={styles.adminItemCard}>
+                        <div>
+                          <strong>
+                            {tItem.pair} · {Number(tItem.quantity || 0)} coins ({tItem.status})
+                          </strong>
+                          <div style={styles.mutedText}>
+                            Hash: {tItem.tx_hash || '—'} · Total:{' '}
+                            {Number(tItem.total_usdt || 0).toFixed(2)} USDT
+                          </div>
+                          {tItem.dispute_reason && (
+                            <div style={{ color: '#fda4af', fontSize: '12px' }}>
+                              Dispute: {tItem.dispute_reason}
+                            </div>
+                          )}
+                          {tItem.proof_url && (
+                            <a
+                              href={tItem.proof_url}
+                              target="_blank"
+                              rel="noreferrer"
+                              style={{ color: '#5eead4', fontSize: '12px' }}
+                            >
+                              Open screenshot proof
+                            </a>
+                          )}
+                        </div>
+                        <div style={styles.orderActions}>
+                          {isDone ? (
+                            <span
+                              style={{
+                                ...styles.statusPill,
+                                ...(trSt === 'CANCELLED' ? styles.disputeBadge : {}),
+                              }}
+                            >
+                              {trSt}
+                            </span>
+                          ) : (
+                            <>
+                              <button
+                                type="button"
+                                disabled={updatingAdmin}
+                                onClick={() => handleAdminResolveTrade(tItem.id, 'COMPLETED')}
+                                style={styles.approveBtn}
+                              >
+                                Complete
+                              </button>
+                              <button
+                                type="button"
+                                disabled={updatingAdmin}
+                                onClick={() => handleAdminResolveTrade(tItem.id, 'CANCELLED')}
+                                style={styles.rejectBtn}
+                              >
+                                Cancel
+                              </button>
+                            </>
+                          )}
+                        </div>
+                      </div>
+                    );
+                  })}
+                </div>
+              )}
+            </div>
+
+            <div style={styles.card}>
+              <div style={styles.kicker}>DEPOSIT REQUESTS</div>
+              <h3 style={styles.cardTitle}>Deposits ({pendingDeposits.length})</h3>
+              {pendingDeposits.length === 0 ? (
+                <p style={styles.mutedText}>No deposit records found.</p>
+              ) : (
+                <div style={styles.listStack}>
+                  {pendingDeposits.map((dep) => {
+                    const depStatus = String(
+                      depositStatusOverrides[dep.id] || dep.status || 'PENDING'
+                    ).toUpperCase();
+                    const isApproved = depStatus === 'APPROVED';
+                    const isRejected = depStatus === 'REJECTED';
+
+                    return (
+                      <div key={dep.id} style={styles.adminItemCard}>
+                        <div>
+                          <strong>
+                            {getDepositAmount(dep).toFixed(2)} USDT · {depStatus}
+                          </strong>
+                          <div style={styles.mutedText}>
+                            User: {dep.user_email || dep.user_name || dep.user_id || '—'} · Ref:{' '}
+                            {dep.tx_reference || dep.hash_id || '—'}
+                          </div>
+                          {dep.proof_url && (
+                            <div style={styles.helperText}>
+                              Proof:{' '}
+                              <a
+                                href={dep.proof_url}
+                                target="_blank"
+                                rel="noreferrer"
+                                style={{ color: '#5eead4' }}
+                              >
+                                Open receipt
+                              </a>
+                            </div>
+                          )}
+                        </div>
+                        <div style={styles.orderActions}>
+                          {isApproved ? (
+                            <span style={styles.statusPill}>APPROVED</span>
+                          ) : isRejected ? (
+                            <span style={{ ...styles.statusPill, ...styles.disputeBadge }}>
+                              REJECTED
+                            </span>
+                          ) : (
+                            <>
+                              <button
+                                type="button"
+                                disabled={updatingAdmin}
+                                onClick={() => handleAdminDepositAction(dep, 'APPROVED')}
+                                style={styles.approveBtn}
+                              >
+                                Approve
+                              </button>
+                              <button
+                                type="button"
+                                disabled={updatingAdmin}
+                                onClick={() => handleAdminDepositAction(dep, 'REJECTED')}
+                                style={styles.rejectBtn}
+                              >
+                                Reject
+                              </button>
+                            </>
+                          )}
+                        </div>
+                      </div>
+                    );
+                  })}
+                </div>
+              )}
+            </div>
+
+            <div style={styles.card}>
+              <div style={styles.kicker}>USER BALANCES</div>
+              <h3 style={styles.cardTitle}>App Users ({usersList.length})</h3>
+              {usersList.length === 0 ? (
+                <p style={styles.mutedText}>No profiles found in app_users.</p>
+              ) : (
+                <div style={styles.listStack}>
+                  {usersList.map((u) => {
+                    const rowKey = u.id;
+                    if (!rowKey) return null;
+                    return (
+                      <div key={rowKey} style={styles.adminItemCard}>
+                        <div>
+                          <strong>{u.name || u.email || rowKey}</strong>
+                          <div style={styles.mutedText}>ID: {rowKey}</div>
+                        </div>
+                        <div style={styles.orderActions}>
+                          <input
+                            type="number"
+                            step="any"
+                            value={balanceInputs[rowKey] ?? '0'}
+                            onChange={(e) =>
+                              setBalanceInputs((prev) => ({
+                                ...prev,
+                                [rowKey]: e.target.value,
+                              }))
+                            }
+                            style={styles.balanceInputCompact}
+                          />
+                          <button
+                            type="button"
+                            disabled={updatingAdmin}
+                            onClick={() => handleAdminSaveBalance(u)}
+                            style={styles.secondaryBtn}
+                          >
+                            Save
+                          </button>
+                        </div>
+                      </div>
+                    );
+                  })}
+                </div>
+              )}
+            </div>
+          </section>
+        )}
+      </div>
+    </div>
+  );
+}
+
+const styles = {
+  page: {
+    minHeight: '100vh',
+    backgroundColor: '#070d12',
+    color: '#e6edf3',
+    padding: '16px',
+    fontFamily: 'system-ui, -apple-system, sans-serif',
+  },
+  container: {
+    maxWidth: '680px',
+    margin: '0 auto',
+    display: 'flex',
+    flexDirection: 'column',
+    gap: '14px',
+  },
+  modalBackdrop: {
+    position: 'fixed',
+    inset: 0,
+    backgroundColor: 'rgba(3, 7, 11, 0.85)',
+    display: 'flex',
+    alignItems: 'center',
+    justifyContent: 'center',
+    padding: '16px',
+    zIndex: 50,
+    overflowY: 'auto',
+  },
+  modalCard: {
+    width: '100%',
+    maxWidth: '520px',
+    maxHeight: '90vh',
+    overflowY: 'auto',
+    padding: '18px',
+    borderRadius: '14px',
+    backgroundColor: '#0d1720',
+    border: '1px solid #2dd4bf',
+    display: 'flex',
+    flexDirection: 'column',
+    gap: '12px',
+  },
+  kycLockBanner: {
+    padding: '12px 14px',
+    borderRadius: '12px',
+    backgroundColor: '#2a1d0b',
+    border: '1px solid #925c16',
+    color: '#fcd34d',
+    fontSize: '13px',
+    display: 'flex',
+    flexWrap: 'wrap',
+    alignItems: 'center',
+    justifyContent: 'space-between',
+    gap: '10px',
+  },
+  authBar: {
+    display: 'flex',
+    flexWrap: 'wrap',
+    alignItems: 'center',
+    justifyContent: 'space-between',
+    gap: '8px',
+    padding: '10px 12px',
+    borderRadius: '12px',
+    backgroundColor: '#0e1821',
+    border: '1px solid #1b2c3b',
+  },
+  authStack: {
+    display: 'flex',
+    flexDirection: 'column',
+    gap: '8px',
+    width: '100%',
+  },
+  authModeRow: {
+    display: 'flex',
+    flexWrap: 'wrap',
+    gap: '8px',
+  },
+  modePill: {
+    padding: '6px 12px',
+    borderRadius: '8px',
+    border: '1px solid #223647',
+    backgroundColor: '#081017',
+    color: '#94a3b8',
+    fontSize: '12px',
+    fontWeight: 600,
+    cursor: 'pointer',
+  },
+  modePillActive: {
+    backgroundColor: '#122c2b',
+    borderColor: '#2dd4bf',
+    color: '#5eead4',
+  },
+  authEmail: {
+    fontSize: '13px',
+    color: '#cbd5e1',
+  },
+  authForm: {
+    display: 'flex',
+    flexWrap: 'wrap',
+    alignItems: 'center',
+    gap: '8px',
+    width: '100%',
+  },
+  headerCard: {
+    display: 'flex',
+    flexWrap: 'wrap',
+    alignItems: 'center',
+    justifyContent: 'space-between',
+    gap: '12px',
+    padding: '16px',
+    borderRadius: '14px',
+    backgroundColor: '#0d1720',
+    border: '1px solid #1a2b3a',
+  },
+  brandRow: {
+    display: 'flex',
+    alignItems: 'center',
+    gap: '12px',
+  },
+  logoBadge: {
+    width: '40px',
+    height: '40px',
+    borderRadius: '10px',
+    backgroundColor: '#112926',
+    color: '#34d399',
+    display: 'flex',
+    alignItems: 'center',
+    justifyContent: 'center',
+    fontWeight: 700,
+  },
+  title: {
+    margin: 0,
+    fontSize: '18px',
+    fontWeight: 700,
+  },
+  subtitleRow: {
+    display: 'flex',
+    flexWrap: 'wrap',
+    alignItems: 'center',
+    gap: '10px',
+    marginTop: '4px',
+  },
+  subtitle: {
+    fontSize: '13px',
+    color: '#94a3b8',
+  },
+  statusDot: {
+    fontSize: '12px',
+    color: '#34d399',
+    fontWeight: 600,
+  },
+  balanceBox: {
+    padding: '10px 14px',
+    borderRadius: '10px',
+    backgroundColor: '#09121a',
+    border: '1px solid #182a38',
+    textAlign: 'right',
+  },
+  balanceLabel: {
+    fontSize: '10px',
+    letterSpacing: '0.06em',
+    color: '#94a3b8',
+  },
+  balanceValue: {
+    fontSize: '18px',
+    fontWeight: 700,
+    color: '#34d399',
+    marginTop: '2px',
+  },
+  tabs: {
+    display: 'grid',
+    borderBottom: '1px solid #1b2c3b',
+  },
+  tabBtn: {
+    padding: '12px 8px',
+    background: 'transparent',
+    border: 'none',
+    borderBottom: '2px solid transparent',
+    color: '#94a3b8',
+    fontSize: '13px',
+    fontWeight: 600,
+    cursor: 'pointer',
+  },
+  tabActive: {
+    color: '#f8fafc',
+    borderBottomColor: '#2dd4bf',
+  },
+  sectionStack: {
+    display: 'flex',
+    flexDirection: 'column',
+    gap: '14px',
+  },
+  card: {
+    padding: '16px',
+    borderRadius: '14px',
+    backgroundColor: '#0d1720',
+    border: '1px solid #1a2b3a',
+    display: 'flex',
+    flexDirection: 'column',
+    gap: '12px',
+  },
+  takeOrderCard: {
+    padding: '16px',
+    borderRadius: '14px',
+    backgroundColor: '#0c1e24',
+    border: '1px solid #2dd4bf',
+    display: 'flex',
+    flexDirection: 'column',
+    gap: '12px',
+  },
+  cardHeaderRow: {
+    display: 'flex',
+    flexWrap: 'wrap',
+    alignItems: 'flex-start',
+    justifyContent: 'space-between',
+    gap: '12px',
+  },
+  kicker: {
+    fontSize: '11px',
+    letterSpacing: '0.07em',
+    color: '#8da2b5',
+    fontWeight: 600,
+  },
+  sectionTitle: {
+    margin: '4px 0',
+    fontSize: '22px',
+    fontWeight: 700,
+  },
+  cardTitle: {
+    margin: '4px 0 0',
+    fontSize: '18px',
+    fontWeight: 700,
+  },
+  mutedText: {
+    margin: 0,
+    fontSize: '13px',
+    color: '#94a3b8',
+  },
+  helperText: {
+    fontSize: '12px',
+    color: '#8da2b5',
+  },
+  statBox: {
+    textAlign: 'right',
+  },
+  statNumber: {
+    fontSize: '22px',
+    fontWeight: 700,
+  },
+  pairRow: {
+    display: 'flex',
+    flexWrap: 'wrap',
+    gap: '8px',
+  },
+  pairChip: {
+    padding: '6px 12px',
+    borderRadius: '8px',
+    border: '1px solid #223647',
+    backgroundColor: '#09121a',
+    color: '#cbd5e1',
+    fontSize: '12px',
+    fontWeight: 600,
+    cursor: 'pointer',
+  },
+  pairChipActive: {
+    backgroundColor: '#122c2b',
+    borderColor: '#2dd4bf',
+    color: '#5eead4',
+  },
+  sideSwitch: {
+    display: 'flex',
+    gap: '6px',
+    backgroundColor: '#09121a',
+    padding: '4px',
+    borderRadius: '10px',
+    border: '1px solid #1b2c3b',
+  },
+  sideBtn: {
+    padding: '6px 12px',
+    borderRadius: '7px',
+    border: 'none',
+    backgroundColor: 'transparent',
+    color: '#94a3b8',
+    fontSize: '12px',
+    fontWeight: 700,
+    cursor: 'pointer',
+  },
+  buyActive: {
+    backgroundColor: '#133824',
+    color: '#4ade80',
+  },
+  sellActive: {
+    backgroundColor: '#3b151a',
+    color: '#fb7185',
+  },
+  twoCol: {
+    display: 'grid',
+    gridTemplateColumns: 'repeat(auto-fit, minmax(180px, 1fr))',
+    gap: '12px',
+  },
+  fieldGroup: {
+    display: 'flex',
+    flexDirection: 'column',
+    gap: '6px',
+  },
+  fieldLabel: {
+    fontSize: '13px',
+    fontWeight: 600,
+    color: '#e2e8f0',
+  },
+  input: {
+    padding: '11px 12px',
+    borderRadius: '10px',
+    border: '1px solid #223647',
+    backgroundColor: '#081017',
+    color: '#f8fafc',
+    fontSize: '14px',
+  },
+  inputCompact: {
+    flex: 1,
+    minWidth: '160px',
+    padding: '8px 10px',
+    borderRadius: '8px',
+    border: '1px solid #223647',
+    backgroundColor: '#081017',
+    color: '#f8fafc',
+    fontSize: '13px',
+  },
+  balanceInputCompact: {
+    width: '100px',
+    padding: '7px 9px',
+    borderRadius: '8px',
+    border: '1px solid #223647',
+    backgroundColor: '#081017',
+    color: '#f8fafc',
+    fontSize: '13px',
+  },
+  summaryBox: {
+    padding: '12px',
+    borderRadius: '10px',
+    backgroundColor: '#09121a',
+    border: '1px solid #182a38',
+    display: 'flex',
+    flexDirection: 'column',
+    gap: '6px',
+  },
+  summaryRow: {
+    display: 'flex',
+    justifyContent: 'space-between',
+    fontSize: '13px',
+  },
+  primaryBtn: {
+    padding: '12px 16px',
+    borderRadius: '10px',
+    border: 'none',
+    backgroundColor: '#4ade80',
+    color: '#062012',
+    fontSize: '15px',
+    fontWeight: 700,
+    cursor: 'pointer',
+  },
+  sellSubmitBtn: {
+    backgroundColor: '#fb7185',
+    color: '#28070c',
+  },
+  primaryBtnCompact: {
+    padding: '8px 14px',
+    borderRadius: '8px',
+    border: 'none',
+    backgroundColor: '#4ade80',
+    color: '#062012',
+    fontSize: '13px',
+    fontWeight: 700,
+    cursor: 'pointer',
+  },
+  secondaryBtn: {
+    padding: '8px 12px',
+    borderRadius: '8px',
+    border: '1px solid #263d52',
+    backgroundColor: '#122130',
+    color: '#e2e8f0',
+    fontSize: '12px',
+    fontWeight: 600,
+    cursor: 'pointer',
+    alignSelf: 'flex-start',
+  },
+  takeBtn: {
+    padding: '7px 12px',
+    borderRadius: '8px',
+    border: 'none',
+    backgroundColor: '#2dd4bf',
+    color: '#04201e',
+    fontSize: '12px',
+    fontWeight: 700,
+    cursor: 'pointer',
+  },
+  approveBtn: {
+    padding: '7px 12px',
+    borderRadius: '8px',
+    border: 'none',
+    backgroundColor: '#4ade80',
+    color: '#062012',
+    fontSize: '12px',
+    fontWeight: 700,
+    cursor: 'pointer',
+  },
+  rejectBtn: {
+    padding: '7px 12px',
+    borderRadius: '8px',
+    border: 'none',
+    backgroundColor: '#fb7185',
+    color: '#28070c',
+    fontSize: '12px',
+    fontWeight: 700,
+    cursor: 'pointer',
+  },
+  addressCard: {
+    padding: '12px',
+    borderRadius: '10px',
+    backgroundColor: '#09121a',
+    border: '1px solid #1d3040',
+    display: 'flex',
+    flexDirection: 'column',
+    gap: '10px',
+  },
+  monoText: {
+    fontFamily: 'monospace',
+    fontSize: '13px',
+    color: '#f8fafc',
+    wordBreak: 'break-all',
+  },
+  monoBox: {
+    fontFamily: 'monospace',
+    fontSize: '13px',
+    padding: '10px 12px',
+    borderRadius: '8px',
+    backgroundColor: '#09121a',
+    border: '1px solid #182a38',
+    wordBreak: 'break-all',
+    marginTop: '4px',
+  },
+  badge: {
+    padding: '4px 10px',
+    borderRadius: '999px',
+    backgroundColor: '#132433',
+    color: '#cbd5e1',
+    fontSize: '12px',
+    fontWeight: 600,
+  },
+  statusPill: {
+    padding: '4px 10px',
+    borderRadius: '999px',
+    backgroundColor: '#0f2d28',
+    color: '#34d399',
+    fontSize: '12px',
+    fontWeight: 700,
+  },
+  disputeBadge: {
+    backgroundColor: '#3b151a',
+    color: '#fda4af',
+  },
+  emptyState: {
+    padding: '28px 16px',
+    borderRadius: '10px',
+    border: '1px dashed #223647',
+    textAlign: 'center',
+    display: 'flex',
+    flexDirection: 'column',
+    gap: '6px',
+  },
+  emptyTitle: {
+    fontSize: '16px',
+    fontWeight: 700,
+  },
+  listStack: {
+    display: 'flex',
+    flexDirection: 'column',
+    gap: '8px',
+  },
+  orderRowCard: {
+    padding: '12px',
+    borderRadius: '10px',
+    backgroundColor: '#09121a',
+    border: '1px solid #182a38',
+    display: 'flex',
+    flexWrap: 'wrap',
+    justifyContent: 'space-between',
+    alignItems: 'center',
+    gap: '10px',
+  },
+  adminItemCard: {
+    padding: '12px',
+    borderRadius: '10px',
+    backgroundColor: '#09121a',
+    border: '1px solid #182a38',
+    display: 'flex',
+    flexWrap: 'wrap',
+    justifyContent: 'space-between',
+    alignItems: 'center',
+    gap: '10px',
+  },
+  orderActions: {
+    display: 'flex',
+    flexWrap: 'wrap',
+    alignItems: 'center',
+    gap: '8px',
+  },
+  formStack: {
+    display: 'flex',
+    flexDirection: 'column',
+    gap: '12px',
+    marginTop: '4px',
+  },
+  banner: {
+    padding: '10px 14px',
+    borderRadius: '10px',
+    fontSize: '13px',
+    fontWeight: 600,
+  },
+  bannerSuccess: {
+    backgroundColor: '#0f2d28',
+    color: '#6ee7b7',
+    border: '1px solid #1e594d',
+  },
+  bannerError: {
+    backgroundColor: '#2d1216',
+    color: '#fda4af',
+    border: '1px solid #6b222c',
+  },
+};
