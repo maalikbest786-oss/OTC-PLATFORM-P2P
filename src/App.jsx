@@ -30,6 +30,10 @@ function getOrderPrice(ord) {
   return Number(ord?.price_per_coin ?? ord?.price ?? 0) || 0;
 }
 
+function getDepositAmount(dep) {
+  return Number(dep?.amount_usdt ?? dep?.amount ?? 0) || 0;
+}
+
 export default function App() {
   const [activeTab, setActiveTab] = useState('order_book'); // 'order_book' | 'active_trades' | 'deposits' | 'admin'
   const [selectedPair, setSelectedPair] = useState(INITIAL_PAIRS[0]);
@@ -1133,7 +1137,7 @@ export default function App() {
       if (depErr) throw depErr;
 
       if (nextStatus === 'APPROVED' && dep.user_id) {
-        const depositAmt = Number(dep.amount_usdt) || 0;
+        const depositAmt = getDepositAmount(dep);
         const { data: profile } = await supabase
           .from('app_users')
           .select('*')
@@ -2408,7 +2412,7 @@ export default function App() {
                     <div key={dep.id} style={styles.adminItemCard}>
                       <div>
                         <strong>
-                          {Number(dep.amount_usdt || 0).toFixed(2)} USDT · {dep.status || 'PENDING'}
+                          {getDepositAmount(dep).toFixed(2)} USDT · {dep.status || 'PENDING'}
                         </strong>
                         <div style={styles.mutedText}>
                           User: {dep.user_email || dep.user_id || '—'} · Ref:{' '}
