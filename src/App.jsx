@@ -10,6 +10,8 @@ const DEPOSIT_ADDRESS = '0xD54f0CA87eCf1bd87aF4A26551dd88fB1c130f7D';
 const ADMIN_EMAIL = 'wellwisher1413@gmail.com';
 
 const TWO_HOURS_MS = 2 * 60 * 60 * 1000;
+const TWENTY_FOUR_HOURS_MS = 24 * 60 * 60 * 1000;
+const MAX_CANCELS_PER_24H = 3;
 
 const supabase = createClient(SUPABASE_URL, SUPABASE_PUBLISHABLE_KEY);
 
@@ -22,8 +24,8 @@ const INITIAL_PAIRS = [
   'VERY/USDT',
 ];
 const DEFAULT_FEE_USDT = 1.0;
-// 'SPLIT_50_50' | 'BUYER_ALL' | 'SELLER_ALL'
 const DEFAULT_FEE_MODE = 'SPLIT_50_50';
+const DEFAULT_WITHDRAW_FEE_USDT = 0.1;
 
 function generateUuid() {
   if (typeof crypto !== 'undefined' && typeof crypto.randomUUID === 'function') {
@@ -126,10 +128,10 @@ function guessFallbackValueForColumn(colName, payload) {
     return payload.tx_reference || '';
   }
   if (lower.includes('wallet') || lower.includes('address')) {
-    return payload.wallet_address || DEPOSIT_ADDRESS;
+    return payload.bep20_address || payload.wallet_address || DEPOSIT_ADDRESS;
   }
-  if (lower.includes('proof') || lower.includes('url') || lower.includes('receipt')) {
-    return payload.proof_url || '';
+  if (lower.includes('proof') || lower.includes('url') || lower.includes('receipt') || lower.includes('avatar')) {
+    return payload.avatar_url || payload.proof_url || '';
   }
   if (lower.includes('status')) {
     return payload.status || 'PENDING';
@@ -280,7 +282,7 @@ async function adjustUserBalance(userId, email, rawName, deltaAmt) {
 }
 
 export default function App() {
-  const [activeTab, setActiveTab] = useState('order_book');
+  const [activeTab, setActiveTab] = useState('order_book'); // 'order_book' | 'active_trades' | 'deposits' | 'profile' | 'admin'
   const [pairs, setPairs] = useState(() => {
     try {
       const saved = localStorage.getItem('px_pairs_v1');
@@ -291,7 +293,7 @@ export default function App() {
     }
   });
   const [selectedPair, setSelectedPair] = useState(() => pairs[0] || INITIAL_PAIRS[0]);
-  const [orderSide, setOrderSide] = useState('buy');
+  const [orderSide, setOrderSide] = useState('buy'); // 'buy' | 'sell'
   const [session, setSession] = useState(null);
   const [nowMs, setNowMs] = useState(() => Date.now());
 
@@ -315,10 +317,20 @@ export default function App() {
       return DEFAULT_FEE_MODE;
     }
   });
+  const [withdrawFeeUsdt, setWithdrawFeeUsdt] = useState(() => {
+    try {
+      const saved = localStorage.getItem('px_withdraw_fee_v1');
+      const val = saved !== null ? parseFloat(saved) : DEFAULT_WITHDRAW_FEE_USDT;
+      return !Number.isNaN(val) && val >= 0 ? val : DEFAULT_WITHDRAW_FEE_USDT;
+    } catch {
+      return DEFAULT_WITHDRAW_FEE_USDT;
+    }
+  });
 
   const [newPairInput, setNewPairInput] = useState('');
   const [feeInput, setFeeInput] = useState(() => String(feeUsdt));
   const [feeModeInput, setFeeModeInput] = useState(() => feeMode);
+  const [withdrawFeeInput, setWithdrawFeeInput] = useState(() => String(withdrawFeeUsdt));
 
   const [authMode, setAuthMode] = useState('password');
   const [authEmail, setAuthEmail] = useState('');
@@ -331,6 +343,21 @@ export default function App() {
   const [confirmPassword, setConfirmPassword] = useState('');
   const [savingPassword, setSavingPassword] = useState(false);
 
+  // Profile & suspension state
+  const [profileRecord, setProfileRecord] = useState(null);
+  const [profileNameInput, setProfileNameInput] = useState('');
+  const [profileBep20Input, setProfileBep20Input] = useState('');
+  const [profileAvatarUrl, setProfileAvatarUrl] = useState('');
+  const [avatarFile, setAvatarFile] = useState(null);
+  const [savingProfile, setSavingProfile] = useState(false);
+
+  // Withdrawal state
+  const [withdrawAmount, setWithdrawAmount] = useState('');
+  const [withdrawPassword, setWithdrawPassword] = useState('');
+  const [submittingWithdraw, setSubmittingWithdraw] = useState(false);
+  const [withdrawalsAdmin, setWithdrawalsAdmin] = useState([]);
+
+  // Balance & database state
   const [availableBalance, setAvailableBalance] = useState(0);
   const [orders, setOrders] = useState([]);
   const [allPairsOrdersCount, setAllPairsOrdersCount] = useState({});
@@ -343,6 +370,7 @@ export default function App() {
   const [loadingData, setLoadingData] = useState(true);
   const [statusBanner, setStatusBanner] = useState(null);
 
+  // KYC popup & form state
   const [kycRecord, setKycRecord] = useState(null);
   const [showKycPopup, setShowKycPopup] = useState(false);
   const [kycFullName, setKycFullName] = useState('');
@@ -352,27 +380,30 @@ export default function App() {
   const [selfieFile, setSelfieFile] = useState(null);
   const [submittingKyc, setSubmittingKyc] = useState(false);
 
+  // Order form state
   const [pricePerCoin, setPricePerCoin] = useState('');
   const [coinQuantity, setCoinQuantity] = useState('');
   const [receivingWallet, setReceivingWallet] = useState('');
   const [submittingOrder, setSubmittingOrder] = useState(false);
 
+  // Take / Partial Fill order state
   const [selectedOrderToTake, setSelectedOrderToTake] = useState(null);
   const [takeQuantity, setTakeQuantity] = useState('');
   const [takingOrder, setTakingOrder] = useState(false);
 
+  // Active trade proof & cancel per-trade state
   const [tradeHashInputs, setTradeHashInputs] = useState({});
   const [tradeProofFiles, setTradeProofFiles] = useState({});
-  const [disputeBoxOpen, setDisputeBoxOpen] = useState({});
-  const [disputeReasonInputs, setDisputeReasonInputs] = useState({});
   const [submittingTradeAction, setSubmittingTradeAction] = useState(null);
   const [autoCompletingIds, setAutoCompletingIds] = useState({});
 
+  // Deposit form state
   const [depositAmount, setDepositAmount] = useState('');
   const [txReference, setTxReference] = useState('');
   const [receiptFile, setReceiptFile] = useState(null);
   const [submittingDeposit, setSubmittingDeposit] = useState(false);
 
+  // Admin balance edit state
   const [balanceInputs, setBalanceInputs] = useState({});
   const [updatingAdmin, setUpdatingAdmin] = useState(false);
 
@@ -384,7 +415,62 @@ export default function App() {
   const isKycApproved = isAdmin || kycStatusUpper === 'APPROVED';
   const isKycPending = !isAdmin && kycStatusUpper === 'PENDING';
 
+  const suspendedUntilMs = useMemo(() => {
+    const raw = profileRecord?.suspended_until;
+    if (!raw) return 0;
+    const parsed = Date.parse(raw);
+    return Number.isNaN(parsed) ? 0 : parsed;
+  }, [profileRecord]);
+
+  const isSuspended = !isAdmin && suspendedUntilMs > nowMs;
+
   const sideFees = useMemo(() => computeSideFees(feeUsdt, feeMode), [feeUsdt, feeMode]);
+
+  const matchedTradeItems = useMemo(
+    () => trades.filter((t) => t._recordType === 'MATCHED_TRADE'),
+    [trades]
+  );
+  const orderListingItems = useMemo(
+    () => trades.filter((t) => t._recordType === 'ORDER_LISTING'),
+    [trades]
+  );
+
+  const activeMatchedTrades = useMemo(() => {
+    return matchedTradeItems.filter((tr) => {
+      const stUpper = String(tr.status || 'AWAITING_PAYMENT').toUpperCase();
+      return (
+        stUpper !== 'COMPLETED' &&
+        stUpper !== 'AUTO_COMPLETED' &&
+        stUpper !== 'CANCELLED' &&
+        !Boolean(tr.buyer_confirmed)
+      );
+    });
+  }, [matchedTradeItems]);
+
+  const hasActiveTrade = activeMatchedTrades.length > 0;
+
+  const escrowHoldUsdt = useMemo(() => {
+    if (!session?.user?.id) return 0;
+    let hold = 0;
+    activeMatchedTrades.forEach((tr) => {
+      const amt = Number(tr.total_usdt || 0) || 0;
+      const tFee = typeof tr.fee_usdt === 'number' ? tr.fee_usdt : feeUsdt;
+      const tMode = tr.fee_mode || feeMode;
+      const { buyerFee, sellerFee } = computeSideFees(tFee, tMode);
+      if (tr.buyer_id === session.user.id) {
+        hold += amt + buyerFee;
+      }
+      if (tr.seller_id === session.user.id && sellerFee > 0) {
+        hold += sellerFee;
+      }
+    });
+    return Number(hold.toFixed(4));
+  }, [activeMatchedTrades, session?.user?.id, feeUsdt, feeMode]);
+
+  const displayAvailableBalance = useMemo(() => {
+    if (isAdmin) return availableBalance;
+    return Number(Math.max(0, availableBalance - escrowHoldUsdt).toFixed(2));
+  }, [isAdmin, availableBalance, escrowHoldUsdt]);
 
   const tradeTotal = useMemo(() => {
     const price = parseFloat(pricePerCoin) || 0;
@@ -402,6 +488,11 @@ export default function App() {
     return qty * getOrderPrice(selectedOrderToTake);
   }, [selectedOrderToTake, takeQuantity]);
 
+  const parsedWithdrawAmount = parseFloat(withdrawAmount) || 0;
+  const totalWithdrawDeduction = Number(
+    (parsedWithdrawAmount + withdrawFeeUsdt).toFixed(4)
+  );
+
   useEffect(() => {
     try {
       localStorage.setItem('px_pairs_v1', JSON.stringify(pairs));
@@ -415,10 +506,12 @@ export default function App() {
     try {
       localStorage.setItem('px_fee_usdt_v1', String(feeUsdt));
       localStorage.setItem('px_fee_mode_v1', feeMode);
+      localStorage.setItem('px_withdraw_fee_v1', String(withdrawFeeUsdt));
     } catch {}
     setFeeInput(String(feeUsdt));
     setFeeModeInput(feeMode);
-  }, [feeUsdt, feeMode]);
+    setWithdrawFeeInput(String(withdrawFeeUsdt));
+  }, [feeUsdt, feeMode, withdrawFeeUsdt]);
 
   useEffect(() => {
     const interval = setInterval(() => {
@@ -523,10 +616,17 @@ export default function App() {
     e.preventDefault();
     if (!isAdmin) return;
     const parsedFee = parseFloat(feeInput);
-    if (Number.isNaN(parsedFee) || parsedFee < 0) {
+    const parsedWithdrawFee = parseFloat(withdrawFeeInput);
+
+    if (
+      Number.isNaN(parsedFee) ||
+      parsedFee < 0 ||
+      Number.isNaN(parsedWithdrawFee) ||
+      parsedWithdrawFee < 0
+    ) {
       setStatusBanner({
         type: 'error',
-        text: 'Enter a valid non-negative fee amount in USDT.',
+        text: 'Enter valid non-negative numbers for trade fee and withdrawal fee.',
       });
       return;
     }
@@ -538,9 +638,10 @@ export default function App() {
 
     setFeeUsdt(Number(parsedFee.toFixed(4)));
     setFeeMode(nextMode);
+    setWithdrawFeeUsdt(Number(parsedWithdrawFee.toFixed(4)));
     setStatusBanner({
       type: 'success',
-      text: `Fee updated: ${parsedFee.toFixed(4)} USDT · Mode: ${nextMode}.`,
+      text: `Saved: Trade fee ${parsedFee.toFixed(4)} USDT (${nextMode}) · Withdrawal fee ${parsedWithdrawFee.toFixed(4)} USDT.`,
     });
   }
 
@@ -586,10 +687,9 @@ export default function App() {
   }
 
   useEffect(() => {
-    const matched = trades.filter((t) => t._recordType === 'MATCHED_TRADE');
-    if (!matched.length) return;
+    if (!matchedTradeItems.length) return;
 
-    matched.forEach((tr) => {
+    matchedTradeItems.forEach((tr) => {
       const stUpper = String(tr.status || '').toUpperCase();
       const isFinished =
         stUpper === 'COMPLETED' ||
@@ -621,7 +721,7 @@ export default function App() {
           });
       }
     });
-  }, [nowMs, trades, autoCompletingIds]);
+  }, [nowMs, matchedTradeItems, autoCompletingIds]);
 
   async function uploadProofWithFallback(file, filePath) {
     const { error: primaryErr } = await supabase.storage
@@ -728,8 +828,19 @@ export default function App() {
                 0
             ) || 0;
           setAvailableBalance(bal);
+          setProfileRecord(userProfile);
+          setProfileNameInput(
+            userProfile.name ||
+              (session.user.email ? String(session.user.email).split('@')[0] : '')
+          );
+          setProfileBep20Input(userProfile.bep20_address || '');
+          setProfileAvatarUrl(userProfile.avatar_url || '');
         } else {
           setAvailableBalance(0);
+          setProfileRecord(null);
+          setProfileNameInput(
+            session.user.email ? String(session.user.email).split('@')[0] : ''
+          );
         }
 
         const { data: matchedTrades } = await supabase
@@ -789,6 +900,16 @@ export default function App() {
 
           setKycSubmissionsAdmin(Array.isArray(kycAll) ? kycAll : []);
 
+          try {
+            const { data: wdRows } = await supabase
+              .from('withdrawals')
+              .select('*')
+              .order('created_at', { ascending: false });
+            setWithdrawalsAdmin(Array.isArray(wdRows) ? wdRows : []);
+          } catch {
+            setWithdrawalsAdmin([]);
+          }
+
           const { data: appUsersRows } = await supabase
             .from('app_users')
             .select('*')
@@ -813,17 +934,20 @@ export default function App() {
           setPendingDeposits([]);
           setAllTradesAdmin([]);
           setKycSubmissionsAdmin([]);
+          setWithdrawalsAdmin([]);
           setUsersList([]);
         }
       } else {
         setShowKycPopup(false);
         setShowSetPasswordModal(false);
         setKycRecord(null);
+        setProfileRecord(null);
         setAvailableBalance(0);
         setTrades([]);
         setAllTradesAdmin([]);
         setPendingDeposits([]);
         setKycSubmissionsAdmin([]);
+        setWithdrawalsAdmin([]);
         setUsersList([]);
       }
     } catch (err) {
@@ -833,6 +957,352 @@ export default function App() {
       });
     } finally {
       setLoadingData(false);
+    }
+  }
+
+  async function handleSaveProfile(e) {
+    e.preventDefault();
+    if (!session?.user?.id) return;
+
+    const cleanName = profileNameInput.trim();
+    const cleanBep20 = profileBep20Input.trim();
+
+    if (!cleanName) {
+      setStatusBanner({
+        type: 'error',
+        text: 'Please enter your display name.',
+      });
+      return;
+    }
+
+    setSavingProfile(true);
+    setStatusBanner(null);
+
+    try {
+      let nextAvatar = profileAvatarUrl;
+      if (avatarFile) {
+        const ext = avatarFile.name.split('.').pop()?.toLowerCase() || 'png';
+        const path = `avatars/${session.user.id}_${Date.now()}.${ext}`;
+        nextAvatar = (await uploadProofWithFallback(avatarFile, path)) || nextAvatar;
+      }
+
+      const existing = await fetchUserBalanceRecord(
+        session.user.id,
+        session.user.email
+      );
+
+      const updates = {
+        name: cleanName,
+        bep20_address: cleanBep20,
+        avatar_url: nextAvatar,
+      };
+
+      if (existing && existing.id) {
+        await updateWithFallback('app_users', 'id', existing.id, updates);
+      } else {
+        await insertWithFallback('app_users', {
+          id: session.user.id,
+          email: session.user.email || '',
+          available_balance: 0,
+          balance: 0,
+          usdt_balance: 0,
+          ...updates,
+        });
+      }
+
+      await supabase.auth.updateUser({
+        data: {
+          full_name: cleanName,
+          avatar_url: nextAvatar,
+          bep20_address: cleanBep20,
+        },
+      });
+
+      setProfileAvatarUrl(nextAvatar);
+      setAvatarFile(null);
+      setStatusBanner({
+        type: 'success',
+        text: 'Profile updated (name, avatar & BEP20 address saved).',
+      });
+      await loadExchangeData();
+    } catch (err) {
+      setStatusBanner({
+        type: 'error',
+        text: err?.message || 'Failed to save profile.',
+      });
+    } finally {
+      setSavingProfile(false);
+    }
+  }
+
+  async function handleRequestWithdrawal(e) {
+    e.preventDefault();
+    if (!session?.user?.id || !session?.user?.email) {
+      setStatusBanner({
+        type: 'error',
+        text: 'Please sign in first.',
+      });
+      return;
+    }
+
+    if (isSuspended) {
+      setStatusBanner({
+        type: 'error',
+        text: `Account is suspended for 24h due to repeated trade cancellations. Remaining: ${formatRemainingTime(
+          suspendedUntilMs - Date.now()
+        )}.`,
+      });
+      return;
+    }
+
+    if (hasActiveTrade) {
+      setStatusBanner({
+        type: 'error',
+        text: 'Withdrawal is locked while you have an active trade in escrow. Complete or cancel active trades first.',
+      });
+      return;
+    }
+
+    const amt = parseFloat(withdrawAmount);
+    const addr = (profileBep20Input || profileRecord?.bep20_address || '').trim();
+    const totalNeeded = Number((amt + withdrawFeeUsdt).toFixed(4));
+
+    if (!amt || amt <= 0) {
+      setStatusBanner({
+        type: 'error',
+        text: 'Enter a valid withdrawal amount in USDT.',
+      });
+      return;
+    }
+
+    if (!addr) {
+      setStatusBanner({
+        type: 'error',
+        text: 'Please add and save your BEP20 address in Profile before withdrawing.',
+      });
+      return;
+    }
+
+    if (!withdrawPassword) {
+      setStatusBanner({
+        type: 'error',
+        text: 'Enter your account password to confirm withdrawal.',
+      });
+      return;
+    }
+
+    if (!isAdmin && displayAvailableBalance < totalNeeded) {
+      setStatusBanner({
+        type: 'error',
+        text: `Insufficient available balance. Need ${totalNeeded.toFixed(
+          4
+        )} USDT (including ${withdrawFeeUsdt.toFixed(4)} USDT fee), available: ${displayAvailableBalance.toFixed(
+          2
+        )} USDT.`,
+      });
+      return;
+    }
+
+    setSubmittingWithdraw(true);
+    setStatusBanner(null);
+
+    try {
+      const { error: authErr } = await supabase.auth.signInWithPassword({
+        email: session.user.email.trim(),
+        password: withdrawPassword,
+      });
+
+      if (authErr) {
+        throw new Error('Incorrect password. Withdrawal cancelled.');
+      }
+
+      const resolvedName =
+        profileNameInput.trim() ||
+        profileRecord?.name ||
+        session.user.email.split('@')[0];
+
+      await insertWithFallback('withdrawals', {
+        id: generateUuid(),
+        user_id: session.user.id,
+        user_email: session.user.email,
+        user_name: resolvedName,
+        amount: amt,
+        fee_usdt: withdrawFeeUsdt,
+        total_deduct: totalNeeded,
+        bep20_address: addr,
+        status: 'PENDING',
+        created_at: new Date().toISOString(),
+        updated_at: new Date().toISOString(),
+      });
+
+      setWithdrawAmount('');
+      setWithdrawPassword('');
+      setStatusBanner({
+        type: 'success',
+        text: `Withdrawal request of ${amt.toFixed(
+          2
+        )} USDT (Fee: ${withdrawFeeUsdt.toFixed(4)} USDT) sent to Admin for manual payout & approval.`,
+      });
+      await loadExchangeData();
+    } catch (err) {
+      setStatusBanner({
+        type: 'error',
+        text: err?.message || 'Failed to submit withdrawal request.',
+      });
+    } finally {
+      setSubmittingWithdraw(false);
+    }
+  }
+
+  async function handleAdminApproveWithdrawal(wd) {
+    if (!isAdmin) return;
+    const st = String(wd.status || 'PENDING').toUpperCase();
+    if (st === 'APPROVED') return;
+
+    setUpdatingAdmin(true);
+    setStatusBanner(null);
+
+    try {
+      const amt = Number(wd.amount || 0) || 0;
+      const fee = typeof wd.fee_usdt === 'number' ? wd.fee_usdt : withdrawFeeUsdt;
+      const totalDeduct = Number((amt + fee).toFixed(4));
+
+      await updateWithFallback('withdrawals', 'id', wd.id, {
+        status: 'APPROVED',
+        updated_at: new Date().toISOString(),
+      });
+
+      if (totalDeduct > 0) {
+        await adjustUserBalance(
+          wd.user_id,
+          wd.user_email,
+          wd.user_name,
+          -totalDeduct
+        );
+      }
+
+      setStatusBanner({
+        type: 'success',
+        text: `Withdrawal approved and ${totalDeduct.toFixed(
+          4
+        )} USDT deducted from ${wd.user_email || wd.user_name || 'user'}.`,
+      });
+      await loadExchangeData();
+    } catch (err) {
+      setStatusBanner({
+        type: 'error',
+        text: err?.message || 'Failed to approve withdrawal.',
+      });
+    } finally {
+      setUpdatingAdmin(false);
+    }
+  }
+
+  async function handleAdminRejectWithdrawal(wd) {
+    if (!isAdmin) return;
+    setUpdatingAdmin(true);
+    setStatusBanner(null);
+
+    try {
+      await updateWithFallback('withdrawals', 'id', wd.id, {
+        status: 'REJECTED',
+        updated_at: new Date().toISOString(),
+      });
+
+      setStatusBanner({
+        type: 'success',
+        text: 'Withdrawal request rejected.',
+      });
+      await loadExchangeData();
+    } catch (err) {
+      setStatusBanner({
+        type: 'error',
+        text: err?.message || 'Failed to reject withdrawal.',
+      });
+    } finally {
+      setUpdatingAdmin(false);
+    }
+  }
+
+  async function handleCancelTradeWithLimit(tr) {
+    if (!session?.user?.id || !isKycApproved) return;
+
+    const currentNow = Date.now();
+    if (isSuspended) {
+      setStatusBanner({
+        type: 'error',
+        text: `Account is suspended for 24h. Remaining: ${formatRemainingTime(
+          suspendedUntilMs - currentNow
+        )}.`,
+      });
+      return;
+    }
+
+    const rawTimestamps = Array.isArray(profileRecord?.cancel_timestamps)
+      ? profileRecord.cancel_timestamps
+      : [];
+    const recentCancels = rawTimestamps
+      .map((ts) => (typeof ts === 'number' ? ts : Date.parse(ts)))
+      .filter((ts) => !Number.isNaN(ts) && currentNow - ts < TWENTY_FOUR_HOURS_MS);
+
+    const updatedCancels = [...recentCancels, currentNow];
+    const reachedLimit = updatedCancels.length >= MAX_CANCELS_PER_24H;
+    const nextSuspendedIso = reachedLimit
+      ? new Date(currentNow + TWENTY_FOUR_HOURS_MS).toISOString()
+      : profileRecord?.suspended_until || null;
+
+    setSubmittingTradeAction(tr.id);
+    setStatusBanner(null);
+
+    try {
+      await updateWithFallback('trades', 'id', tr.id, {
+        status: 'CANCELLED',
+        buyer_confirmed: false,
+        updated_at: new Date().toISOString(),
+      });
+
+      if (tr.order_id) {
+        const { data: origOrder } = await supabase
+          .from('orders')
+          .select('*')
+          .eq('id', tr.order_id)
+          .maybeSingle();
+
+        if (origOrder) {
+          const restoredQty = Number(
+            (getOrderQty(origOrder) + Number(tr.quantity || 0)).toFixed(6)
+          );
+          const priceVal = getOrderPrice(origOrder) || Number(tr.price_per_coin || 0);
+          await updateWithFallback('orders', 'id', origOrder.id, {
+            coin_quantity: restoredQty,
+            coin_amount: restoredQty,
+            total_usdt: Number((restoredQty * priceVal).toFixed(4)),
+            status: 'OPEN',
+          });
+        }
+      }
+
+      if (profileRecord?.id) {
+        await updateWithFallback('app_users', 'id', profileRecord.id, {
+          cancel_timestamps: updatedCancels,
+          ...(reachedLimit ? { suspended_until: nextSuspendedIso } : {}),
+        });
+      }
+
+      setStatusBanner({
+        type: reachedLimit ? 'error' : 'success',
+        text: reachedLimit
+          ? `Trade cancelled (${updatedCancels.length}/${MAX_CANCELS_PER_24H} in 24h). Account suspended for 24 hours.`
+          : `Trade cancelled (${updatedCancels.length}/${MAX_CANCELS_PER_24H} cancellations used in 24h). Balance updated immediately.`,
+      });
+      await loadExchangeData();
+    } catch (err) {
+      setStatusBanner({
+        type: 'error',
+        text: err?.message || 'Failed to cancel trade.',
+      });
+    } finally {
+      setSubmittingTradeAction(null);
     }
   }
 
@@ -1004,7 +1474,7 @@ export default function App() {
 
   async function handleSignOut() {
     await supabase.auth.signOut();
-    if (activeTab === 'admin') {
+    if (activeTab === 'admin' || activeTab === 'profile') {
       setActiveTab('order_book');
     }
     setShowKycPopup(false);
@@ -1143,6 +1613,16 @@ export default function App() {
       return;
     }
 
+    if (isSuspended) {
+      setStatusBanner({
+        type: 'error',
+        text: `Account is suspended for 24h due to trade cancellations. Remaining: ${formatRemainingTime(
+          suspendedUntilMs - Date.now()
+        )}.`,
+      });
+      return;
+    }
+
     if (!isKycApproved) {
       setShowKycPopup(true);
       setStatusBanner({
@@ -1157,10 +1637,18 @@ export default function App() {
     const price = parseFloat(pricePerCoin);
     const qty = parseFloat(coinQuantity);
 
-    if (!price || price <= 0 || !qty || qty <= 0 || !receivingWallet.trim()) {
+    if (!price || price <= 0 || !qty || qty <= 0) {
       setStatusBanner({
         type: 'error',
-        text: 'Enter a valid price, coin quantity, and receiving wallet address.',
+        text: 'Enter a valid price and coin quantity.',
+      });
+      return;
+    }
+
+    if (orderSide === 'buy' && !receivingWallet.trim()) {
+      setStatusBanner({
+        type: 'error',
+        text: 'Enter a receiving coin wallet address for your buy order.',
       });
       return;
     }
@@ -1192,7 +1680,7 @@ export default function App() {
         coin_amount: qty,
         filled_quantity: 0,
         total_usdt: computedTotal,
-        receiving_wallet: receivingWallet.trim(),
+        receiving_wallet: orderSide === 'buy' ? receivingWallet.trim() : '',
         status: 'OPEN',
       });
 
@@ -1223,6 +1711,16 @@ export default function App() {
       return;
     }
 
+    if (isSuspended) {
+      setStatusBanner({
+        type: 'error',
+        text: `Account is suspended for 24h. Remaining: ${formatRemainingTime(
+          suspendedUntilMs - Date.now()
+        )}.`,
+      });
+      return;
+    }
+
     if (!isKycApproved) {
       setShowKycPopup(true);
       setStatusBanner({
@@ -1243,6 +1741,14 @@ export default function App() {
   async function handleConfirmTakeOrder(e) {
     e.preventDefault();
     if (!selectedOrderToTake) return;
+
+    if (isSuspended) {
+      setStatusBanner({
+        type: 'error',
+        text: 'Account is suspended for 24h due to trade cancellations.',
+      });
+      return;
+    }
 
     if (!session?.user?.id || !isKycApproved) {
       setShowKycPopup(true);
@@ -1275,12 +1781,12 @@ export default function App() {
     const requiredBuyerDebit =
       takenUsdt + (takerIsBuyer ? sideFees.buyerFee : 0);
 
-    if (!isAdmin && takerIsBuyer && availableBalance < requiredBuyerDebit) {
+    if (!isAdmin && takerIsBuyer && displayAvailableBalance < requiredBuyerDebit) {
       setStatusBanner({
         type: 'error',
         text: `Low balance: Required amount is ${requiredBuyerDebit.toFixed(
           2
-        )} USDT, which exceeds your available balance (${availableBalance.toFixed(
+        )} USDT, which exceeds your available balance (${displayAvailableBalance.toFixed(
           2
         )} USDT).`,
       });
@@ -1346,7 +1852,7 @@ export default function App() {
       setActiveTab('active_trades');
       setStatusBanner({
         type: 'success',
-        text: `Trade created (2-hour window started) for ${requestedQty} ${
+        text: `Trade created (Escrow hold active & 2-hour window started) for ${requestedQty} ${
           (selectedOrderToTake.pair || selectedPair).split('/')[0]
         }.`,
       });
@@ -1397,7 +1903,7 @@ export default function App() {
       setTradeProofFiles((prev) => ({ ...prev, [tr.id]: null }));
       setStatusBanner({
         type: 'success',
-        text: 'Marked as Transferred. Buyer now has 2 hours to confirm or raise a dispute (otherwise auto-confirms).',
+        text: 'Marked as Transferred. Buyer now has 2 hours to confirm (otherwise auto-confirms).',
       });
       await loadExchangeData();
     } catch (err) {
@@ -1427,50 +1933,13 @@ export default function App() {
       await finalizeTradeSettlement(tr, 'CONFIRMED');
       setStatusBanner({
         type: 'success',
-        text: 'Trade confirmed and completed. Buyer balance deducted and seller balance credited.',
+        text: 'Trade confirmed and completed. Balance and escrow updated immediately.',
       });
       await loadExchangeData();
     } catch (err) {
       setStatusBanner({
         type: 'error',
         text: err?.message || 'Failed to confirm trade.',
-      });
-    } finally {
-      setSubmittingTradeAction(null);
-    }
-  }
-
-  async function handleRaiseDispute(tr) {
-    if (!session?.user?.id || !isKycApproved) return;
-    const reason = (disputeReasonInputs[tr.id] || '').trim();
-    if (!reason) {
-      setStatusBanner({
-        type: 'error',
-        text: 'Please enter the reason for raising a dispute.',
-      });
-      return;
-    }
-
-    setSubmittingTradeAction(tr.id);
-    setStatusBanner(null);
-
-    try {
-      await updateWithFallback('trades', 'id', tr.id, {
-        status: 'DISPUTED',
-        dispute_reason: reason,
-        updated_at: new Date().toISOString(),
-      });
-
-      setDisputeBoxOpen((prev) => ({ ...prev, [tr.id]: false }));
-      setStatusBanner({
-        type: 'success',
-        text: 'Dispute raised. Admin will inspect blockchain proof and settle in favor of the rightful party.',
-      });
-      await loadExchangeData();
-    } catch (err) {
-      setStatusBanner({
-        type: 'error',
-        text: err?.message || 'Failed to raise dispute.',
       });
     } finally {
       setSubmittingTradeAction(null);
@@ -1555,6 +2024,7 @@ export default function App() {
       }
 
       const computedUserName =
+        profileNameInput.trim() ||
         session.user.user_metadata?.full_name ||
         (session.user.email ? session.user.email.split('@')[0] : 'User');
 
@@ -1711,9 +2181,6 @@ export default function App() {
   const visibleOpenOrders = orders.filter(
     (ord) => String(ord.status || 'OPEN').toUpperCase() === 'OPEN' && getOrderQty(ord) > 0
   );
-
-  const matchedTradeItems = trades.filter((t) => t._recordType === 'MATCHED_TRADE');
-  const orderListingItems = trades.filter((t) => t._recordType === 'ORDER_LISTING');
 
   return (
     <div style={styles.page}>
@@ -1908,7 +2375,8 @@ export default function App() {
           {session?.user ? (
             <>
               <span style={styles.authEmail}>
-                Signed in as {session.user.email} {isAdmin ? '· ADMIN' : ''}
+                {profileNameInput || session.user.email} ({session.user.email}){' '}
+                {isAdmin ? '· ADMIN' : ''}
               </span>
               <div style={styles.orderActions}>
                 <button
@@ -2019,6 +2487,14 @@ export default function App() {
           )}
         </div>
 
+        {isSuspended && (
+          <div style={styles.bannerError}>
+            <strong>Account Suspended (24h):</strong> Maximum {MAX_CANCELS_PER_24H} trade
+            cancellations reached within 24 hours. Remaining suspension time:{' '}
+            <strong>{formatRemainingTime(suspendedUntilMs - nowMs)}</strong>.
+          </div>
+        )}
+
         {session?.user && !isKycApproved && (
           <div style={styles.kycLockBanner}>
             <div>
@@ -2046,7 +2522,15 @@ export default function App() {
 
         <header style={styles.headerCard}>
           <div style={styles.brandRow}>
-            <div style={styles.logoBadge}>PX</div>
+            {profileAvatarUrl ? (
+              <img
+                src={profileAvatarUrl}
+                alt="Profile"
+                style={styles.avatarImg}
+              />
+            ) : (
+              <div style={styles.logoBadge}>PX</div>
+            )}
             <div>
               <h1 style={styles.title}>P2P Direct Exchange</h1>
               <div style={styles.subtitleRow}>
@@ -2058,14 +2542,19 @@ export default function App() {
 
           <div style={styles.balanceBox}>
             <div style={styles.balanceLabel}>AVAILABLE BALANCE</div>
-            <div style={styles.balanceValue}>{availableBalance.toFixed(2)} USDT</div>
+            <div style={styles.balanceValue}>{displayAvailableBalance.toFixed(2)} USDT</div>
+            {escrowHoldUsdt > 0 && (
+              <div style={styles.escrowNote}>
+                Escrow Hold: {escrowHoldUsdt.toFixed(2)} USDT
+              </div>
+            )}
           </div>
         </header>
 
         <nav
           style={{
             ...styles.tabs,
-            gridTemplateColumns: isAdmin ? 'repeat(4, 1fr)' : 'repeat(3, 1fr)',
+            gridTemplateColumns: isAdmin ? 'repeat(5, 1fr)' : 'repeat(4, 1fr)',
           }}
         >
           <button
@@ -2097,6 +2586,16 @@ export default function App() {
             }}
           >
             Deposits
+          </button>
+          <button
+            type="button"
+            onClick={() => setActiveTab('profile')}
+            style={{
+              ...styles.tabBtn,
+              ...(activeTab === 'profile' ? styles.tabActive : {}),
+            }}
+          >
+            Profile
           </button>
           {isAdmin && (
             <button
@@ -2189,7 +2688,7 @@ export default function App() {
                 <div style={styles.mutedText}>
                   Available quantity: <strong>{getOrderQty(selectedOrderToTake)}</strong> · Rate:{' '}
                   <strong>{getOrderPrice(selectedOrderToTake).toFixed(4)} USDT</strong> · Your
-                  Balance: <strong>{availableBalance.toFixed(2)} USDT</strong>
+                  Balance: <strong>{displayAvailableBalance.toFixed(2)} USDT</strong>
                 </div>
 
                 <label style={styles.fieldGroup}>
@@ -2294,21 +2793,21 @@ export default function App() {
                 </label>
               </div>
 
-              <label style={styles.fieldGroup}>
-                <span style={styles.fieldLabel}>
-                  {orderSide === 'buy' ? 'Receiving coin wallet' : 'Receiving USDT / payment wallet'}
-                </span>
-                <input
-                  type="text"
-                  placeholder="Enter wallet address"
-                  value={receivingWallet}
-                  onChange={(e) => setReceivingWallet(e.target.value)}
-                  style={styles.input}
-                />
-                <span style={styles.helperText}>
-                  Verify recipient wallet address before posting.
-                </span>
-              </label>
+              {orderSide === 'buy' && (
+                <label style={styles.fieldGroup}>
+                  <span style={styles.fieldLabel}>Receiving coin wallet</span>
+                  <input
+                    type="text"
+                    placeholder="Enter receiving coin wallet address"
+                    value={receivingWallet}
+                    onChange={(e) => setReceivingWallet(e.target.value)}
+                    style={styles.input}
+                  />
+                  <span style={styles.helperText}>
+                    Verify recipient coin wallet address before posting.
+                  </span>
+                </label>
+              )}
 
               <div style={styles.summaryBox}>
                 <div style={styles.summaryRow}>
@@ -2409,8 +2908,8 @@ export default function App() {
               <div style={styles.kicker}>TRADE ACTIVITY & 2-HOUR SETTLEMENT</div>
               <h2 style={styles.sectionTitle}>Active trades</h2>
               <p style={styles.mutedText}>
-                Seller submits Hash + Screenshot and clicks Transferred. Buyer reviews proof within 2
-                hours to confirm or raise dispute (auto-confirms on timeout).
+                Seller submits Hash + Screenshot and clicks Transferred. Max {MAX_CANCELS_PER_24H}{' '}
+                cancellations per 24h (3rd cancellation triggers a 24h account suspension).
               </p>
             </div>
 
@@ -2448,6 +2947,7 @@ export default function App() {
                   const isSeller = Boolean(tr.seller_id && tr.seller_id === session.user.id);
                   const stUpper = String(tr.status || 'AWAITING_PAYMENT').toUpperCase();
                   const isDisputed = stUpper === 'DISPUTED';
+                  const isCancelled = stUpper === 'CANCELLED';
                   const isCompleted =
                     stUpper === 'COMPLETED' ||
                     stUpper === 'AUTO_COMPLETED' ||
@@ -2474,14 +2974,14 @@ export default function App() {
                         <span
                           style={{
                             ...styles.statusPill,
-                            ...(isDisputed ? styles.disputeBadge : {}),
+                            ...(isDisputed || isCancelled ? styles.disputeBadge : {}),
                           }}
                         >
                           {stUpper}
                         </span>
                       </div>
 
-                      {!isCompleted && !isDisputed && (
+                      {!isCompleted && !isDisputed && !isCancelled && (
                         <div style={styles.timerBox}>
                           <span>
                             {isAlreadyTransferred
@@ -2498,7 +2998,7 @@ export default function App() {
                           <strong>{Number(tr.quantity || 0)}</strong>
                         </div>
                         <div>
-                          <div style={styles.kicker}>TRADE AMOUNT</div>
+                          <div style={styles.kicker}>TRADE AMOUNT (ESCROW)</div>
                           <strong>{Number(tr.total_usdt || 0).toFixed(4)} USDT</strong>
                         </div>
                       </div>
@@ -2528,7 +3028,7 @@ export default function App() {
                         </div>
                       )}
 
-                      {!isCompleted && !isDisputed && isSeller && !isAlreadyTransferred && (
+                      {!isCompleted && !isDisputed && !isCancelled && isSeller && !isAlreadyTransferred && (
                         <div style={styles.formStack}>
                           <label style={styles.fieldGroup}>
                             <span style={styles.fieldLabel}>Transaction Hash / Reference</span>
@@ -2575,41 +3075,33 @@ export default function App() {
 
                             <button
                               type="button"
-                              onClick={() =>
-                                setDisputeBoxOpen((prev) => ({
-                                  ...prev,
-                                  [tr.id]: !prev[tr.id],
-                                }))
-                              }
+                              disabled={submittingTradeAction === tr.id}
+                              onClick={() => handleCancelTradeWithLimit(tr)}
                               style={styles.rejectBtn}
                             >
-                              Raise Dispute
+                              Cancel Trade
                             </button>
                           </div>
                         </div>
                       )}
 
-                      {!isCompleted && !isDisputed && isSeller && isAlreadyTransferred && (
+                      {!isCompleted && !isDisputed && !isCancelled && isSeller && isAlreadyTransferred && (
                         <div style={styles.orderActions}>
                           <span style={styles.mutedText}>
                             Proof submitted. Waiting for buyer confirmation or 2-hour auto-confirm.
                           </span>
                           <button
                             type="button"
-                            onClick={() =>
-                              setDisputeBoxOpen((prev) => ({
-                                ...prev,
-                                [tr.id]: !prev[tr.id],
-                              }))
-                            }
+                            disabled={submittingTradeAction === tr.id}
+                            onClick={() => handleCancelTradeWithLimit(tr)}
                             style={styles.rejectBtn}
                           >
-                            Raise Dispute
+                            Cancel Trade
                           </button>
                         </div>
                       )}
 
-                      {!isCompleted && !isDisputed && !isSeller && isBuyer && (
+                      {!isCompleted && !isDisputed && !isCancelled && !isSeller && isBuyer && (
                         <div style={styles.orderActions}>
                           <button
                             type="button"
@@ -2624,43 +3116,11 @@ export default function App() {
 
                           <button
                             type="button"
-                            onClick={() =>
-                              setDisputeBoxOpen((prev) => ({
-                                ...prev,
-                                [tr.id]: !prev[tr.id],
-                              }))
-                            }
-                            style={styles.rejectBtn}
-                          >
-                            Raise Dispute
-                          </button>
-                        </div>
-                      )}
-
-                      {disputeBoxOpen[tr.id] && !isCompleted && (
-                        <div style={styles.formStack}>
-                          <label style={styles.fieldGroup}>
-                            <span style={styles.fieldLabel}>Dispute Reason</span>
-                            <input
-                              type="text"
-                              placeholder="Describe issue (e.g., coins/payment not received or invalid proof)"
-                              value={disputeReasonInputs[tr.id] || ''}
-                              onChange={(e) =>
-                                setDisputeReasonInputs((prev) => ({
-                                  ...prev,
-                                  [tr.id]: e.target.value,
-                                }))
-                              }
-                              style={styles.input}
-                            />
-                          </label>
-                          <button
-                            type="button"
                             disabled={submittingTradeAction === tr.id}
-                            onClick={() => handleRaiseDispute(tr)}
+                            onClick={() => handleCancelTradeWithLimit(tr)}
                             style={styles.rejectBtn}
                           >
-                            Submit Dispute
+                            Cancel Trade
                           </button>
                         </div>
                       )}
@@ -2694,10 +3154,12 @@ export default function App() {
                         </div>
                       </div>
 
-                      <div style={styles.fieldGroup}>
-                        <div style={styles.kicker}>RECEIVING WALLET</div>
-                        <div style={styles.monoBox}>{walletAddr}</div>
-                      </div>
+                      {walletAddr && (
+                        <div style={styles.fieldGroup}>
+                          <div style={styles.kicker}>RECEIVING WALLET</div>
+                          <div style={styles.monoBox}>{walletAddr}</div>
+                        </div>
+                      )}
 
                       <div style={styles.addressCard}>
                         <div style={styles.kicker}>BEP20 WALLET ADDRESS</div>
@@ -2731,7 +3193,7 @@ export default function App() {
                 </div>
                 <div style={styles.statBox}>
                   <div style={styles.kicker}>AVAILABLE BALANCE</div>
-                  <div style={styles.balanceValue}>{availableBalance.toFixed(2)}</div>
+                  <div style={styles.balanceValue}>{displayAvailableBalance.toFixed(2)}</div>
                 </div>
               </div>
             </div>
@@ -2800,14 +3262,169 @@ export default function App() {
           </section>
         )}
 
+        {activeTab === 'profile' && (
+          <section style={styles.sectionStack}>
+            {!session?.user ? (
+              <div style={styles.card}>
+                <p style={styles.mutedText}>Sign in to view and edit your profile or withdraw.</p>
+              </div>
+            ) : (
+              <>
+                <form onSubmit={handleSaveProfile} style={styles.card}>
+                  <div style={styles.cardHeaderRow}>
+                    <div style={styles.brandRow}>
+                      {profileAvatarUrl ? (
+                        <img
+                          src={profileAvatarUrl}
+                          alt="Profile Avatar"
+                          style={styles.avatarLarge}
+                        />
+                      ) : (
+                        <div style={styles.avatarLargePlaceholder}>
+                          {(profileNameInput || session.user.email || 'U').charAt(0).toUpperCase()}
+                        </div>
+                      )}
+                      <div>
+                        <div style={styles.kicker}>USER PROFILE</div>
+                        <h2 style={styles.sectionTitle}>
+                          {profileNameInput || session.user.email}
+                        </h2>
+                        <div style={styles.mutedText}>{session.user.email}</div>
+                      </div>
+                    </div>
+                  </div>
+
+                  <div style={styles.twoCol}>
+                    <div style={styles.summaryBox}>
+                      <span style={styles.kicker}>AVAILABLE BALANCE</span>
+                      <strong style={{ color: '#34d399', fontSize: '16px' }}>
+                        {displayAvailableBalance.toFixed(2)} USDT
+                      </strong>
+                    </div>
+                    <div style={styles.summaryBox}>
+                      <span style={styles.kicker}>ESCROW HOLD (ACTIVE TRADES)</span>
+                      <strong style={{ color: '#fcd34d', fontSize: '16px' }}>
+                        {escrowHoldUsdt.toFixed(2)} USDT
+                      </strong>
+                    </div>
+                  </div>
+
+                  <label style={styles.fieldGroup}>
+                    <span style={styles.fieldLabel}>Profile Picture</span>
+                    <input
+                      type="file"
+                      accept="image/*"
+                      onChange={(e) => setAvatarFile(e.target.files?.[0] || null)}
+                      style={styles.input}
+                    />
+                  </label>
+
+                  <label style={styles.fieldGroup}>
+                    <span style={styles.fieldLabel}>Display Name</span>
+                    <input
+                      type="text"
+                      placeholder="Enter your name"
+                      value={profileNameInput}
+                      onChange={(e) => setProfileNameInput(e.target.value)}
+                      style={styles.input}
+                    />
+                  </label>
+
+                  <label style={styles.fieldGroup}>
+                    <span style={styles.fieldLabel}>BEP20 Withdrawal Wallet Address</span>
+                    <input
+                      type="text"
+                      placeholder="0x... (BEP20 USDT address)"
+                      value={profileBep20Input}
+                      onChange={(e) => setProfileBep20Input(e.target.value)}
+                      style={styles.input}
+                    />
+                  </label>
+
+                  <button type="submit" disabled={savingProfile} style={styles.primaryBtn}>
+                    {savingProfile ? 'Saving profile...' : 'Save Profile'}
+                  </button>
+                </form>
+
+                <form onSubmit={handleRequestWithdrawal} style={styles.card}>
+                  <div style={styles.kicker}>WITHDRAWAL · ADMIN MANUAL PAYOUT</div>
+                  <h3 style={styles.cardTitle}>Withdraw USDT</h3>
+                  <p style={styles.mutedText}>
+                    Allowed only when you have no active trades. Admin verifies your balance,
+                    sends USDT manually, and approves your request.
+                  </p>
+
+                  {hasActiveTrade && (
+                    <div style={styles.bannerError}>
+                      You currently have {activeMatchedTrades.length} active trade(s). Withdrawals
+                      are disabled while trades are active.
+                    </div>
+                  )}
+
+                  <div style={styles.summaryBox}>
+                    <div style={styles.summaryRow}>
+                      <span>Saved BEP20 Address</span>
+                      <strong style={{ fontFamily: 'monospace', fontSize: '12px' }}>
+                        {profileBep20Input || 'Not set yet'}
+                      </strong>
+                    </div>
+                    <div style={styles.summaryRow}>
+                      <span>Withdrawal Fee (Set by Admin)</span>
+                      <strong>{withdrawFeeUsdt.toFixed(4)} USDT</strong>
+                    </div>
+                  </div>
+
+                  <label style={styles.fieldGroup}>
+                    <span style={styles.fieldLabel}>Withdrawal Amount (USDT)</span>
+                    <input
+                      type="number"
+                      step="any"
+                      placeholder="0.00"
+                      value={withdrawAmount}
+                      onChange={(e) => setWithdrawAmount(e.target.value)}
+                      style={styles.input}
+                    />
+                  </label>
+
+                  <label style={styles.fieldGroup}>
+                    <span style={styles.fieldLabel}>Enter Password to Confirm</span>
+                    <input
+                      type="password"
+                      placeholder="Enter your account password"
+                      value={withdrawPassword}
+                      onChange={(e) => setWithdrawPassword(e.target.value)}
+                      style={styles.input}
+                    />
+                  </label>
+
+                  <div style={styles.summaryBox}>
+                    <div style={styles.summaryRow}>
+                      <span>Total Deducted on Approval</span>
+                      <strong>{totalWithdrawDeduction.toFixed(4)} USDT</strong>
+                    </div>
+                  </div>
+
+                  <button
+                    type="submit"
+                    disabled={submittingWithdraw || hasActiveTrade || isSuspended}
+                    style={styles.primaryBtn}
+                  >
+                    {submittingWithdraw ? 'Submitting withdrawal...' : 'Submit Withdrawal Request'}
+                  </button>
+                </form>
+              </>
+            )}
+          </section>
+        )}
+
         {activeTab === 'admin' && isAdmin && (
           <section style={styles.sectionStack}>
             <div style={styles.card}>
               <div style={styles.kicker}>ADMIN CONTROL PANEL</div>
               <h2 style={styles.sectionTitle}>Admin Dashboard</h2>
               <p style={styles.mutedText}>
-                Manage trading pairs, adjust fees & fee payer mode (Split / All Buyer / All Seller),
-                review KYC, resolve disputes, and manage deposits & balances.
+                Manage trading pairs, trade fees & payer mode, withdrawal fee & manual payouts,
+                KYC, trades, deposits, and user balances.
               </p>
             </div>
 
@@ -2846,7 +3463,7 @@ export default function App() {
 
             <form onSubmit={handleAdminSaveFeeSettings} style={styles.card}>
               <div style={styles.kicker}>FEE CONFIGURATION</div>
-              <h3 style={styles.cardTitle}>Fee Amount & Payer Selection</h3>
+              <h3 style={styles.cardTitle}>Trade Fees, Payer Mode & Withdrawal Fee</h3>
 
               <div style={styles.twoCol}>
                 <label style={styles.fieldGroup}>
@@ -2862,7 +3479,7 @@ export default function App() {
                 </label>
 
                 <label style={styles.fieldGroup}>
-                  <span style={styles.fieldLabel}>Who Pays Fee?</span>
+                  <span style={styles.fieldLabel}>Who Pays Trade Fee?</span>
                   <select
                     value={feeModeInput}
                     onChange={(e) => setFeeModeInput(e.target.value)}
@@ -2873,16 +3490,32 @@ export default function App() {
                     <option value="SELLER_ALL">All Fees Paid by Seller</option>
                   </select>
                 </label>
+
+                <label style={styles.fieldGroup}>
+                  <span style={styles.fieldLabel}>Withdrawal Fee per Request (USDT)</span>
+                  <input
+                    type="number"
+                    step="any"
+                    min="0"
+                    value={withdrawFeeInput}
+                    onChange={(e) => setWithdrawFeeInput(e.target.value)}
+                    style={styles.input}
+                  />
+                </label>
               </div>
 
               <div style={styles.summaryBox}>
                 <div style={styles.summaryRow}>
-                  <span>Active Buyer Fee</span>
+                  <span>Active Buyer Trade Fee</span>
                   <strong>{sideFees.buyerFee.toFixed(4)} USDT</strong>
                 </div>
                 <div style={styles.summaryRow}>
-                  <span>Active Seller Fee</span>
+                  <span>Active Seller Trade Fee</span>
                   <strong>{sideFees.sellerFee.toFixed(4)} USDT</strong>
+                </div>
+                <div style={styles.summaryRow}>
+                  <span>Active Withdrawal Fee</span>
+                  <strong>{withdrawFeeUsdt.toFixed(4)} USDT</strong>
                 </div>
               </div>
 
@@ -2890,6 +3523,80 @@ export default function App() {
                 Save Fee Settings
               </button>
             </form>
+
+            <div style={styles.card}>
+              <div style={styles.kicker}>WITHDRAWAL REQUESTS</div>
+              <h3 style={styles.cardTitle}>Withdrawals ({withdrawalsAdmin.length})</h3>
+              {withdrawalsAdmin.length === 0 ? (
+                <p style={styles.mutedText}>No withdrawal requests yet.</p>
+              ) : (
+                <div style={styles.listStack}>
+                  {withdrawalsAdmin.map((wd) => {
+                    const wdSt = String(wd.status || 'PENDING').toUpperCase();
+                    const userRec = usersList.find(
+                      (u) =>
+                        (wd.user_id && u.id === wd.user_id) ||
+                        (wd.user_email &&
+                          u.email &&
+                          u.email.toLowerCase() === wd.user_email.toLowerCase())
+                    );
+                    const currentUserBal =
+                      Number(
+                        userRec?.available_balance ??
+                          userRec?.balance ??
+                          userRec?.usdt_balance ??
+                          0
+                      ) || 0;
+
+                    return (
+                      <div key={wd.id} style={styles.adminItemCard}>
+                        <div>
+                          <strong>
+                            {Number(wd.amount || 0).toFixed(2)} USDT · {wdSt}
+                          </strong>
+                          <div style={styles.mutedText}>
+                            User: {wd.user_name || wd.user_email || wd.user_id} · Current
+                            Balance: <strong>{currentUserBal.toFixed(2)} USDT</strong>
+                          </div>
+                          <div style={styles.mutedText}>
+                            Fee: {Number(wd.fee_usdt ?? withdrawFeeUsdt).toFixed(4)} USDT · BEP20:{' '}
+                            <span style={{ fontFamily: 'monospace' }}>{wd.bep20_address}</span>
+                          </div>
+                        </div>
+                        <div style={styles.orderActions}>
+                          {wdSt === 'APPROVED' ? (
+                            <span style={styles.statusPill}>APPROVED</span>
+                          ) : wdSt === 'REJECTED' ? (
+                            <span style={{ ...styles.statusPill, ...styles.disputeBadge }}>
+                              REJECTED
+                            </span>
+                          ) : (
+                            <>
+                              <button
+                                type="button"
+                                disabled={updatingAdmin}
+                                onClick={() => handleAdminApproveWithdrawal(wd)}
+                                style={styles.approveBtn}
+                              >
+                                Approve & Deduct
+                              </button>
+                              <button
+                                type="button"
+                                disabled={updatingAdmin}
+                                onClick={() => handleAdminRejectWithdrawal(wd)}
+                                style={styles.rejectBtn}
+                              >
+                                Reject
+                              </button>
+                            </>
+                          )}
+                        </div>
+                      </div>
+                    );
+                  })}
+                </div>
+              )}
+            </div>
 
             <div style={styles.card}>
               <div style={styles.kicker}>KYC VERIFICATIONS</div>
@@ -3192,6 +3899,39 @@ const styles = {
     flexDirection: 'column',
     gap: '14px',
   },
+  avatarImg: {
+    width: '40px',
+    height: '40px',
+    borderRadius: '10px',
+    objectFit: 'cover',
+    border: '1px solid #2dd4bf',
+  },
+  avatarLarge: {
+    width: '56px',
+    height: '56px',
+    borderRadius: '14px',
+    objectFit: 'cover',
+    border: '1px solid #2dd4bf',
+  },
+  avatarLargePlaceholder: {
+    width: '56px',
+    height: '56px',
+    borderRadius: '14px',
+    backgroundColor: '#112926',
+    color: '#34d399',
+    display: 'flex',
+    alignItems: 'center',
+    justifyContent: 'center',
+    fontSize: '22px',
+    fontWeight: 700,
+    border: '1px solid #2dd4bf',
+  },
+  escrowNote: {
+    fontSize: '11px',
+    color: '#fcd34d',
+    marginTop: '3px',
+    fontWeight: 600,
+  },
   timerBox: {
     padding: '10px 12px',
     borderRadius: '10px',
@@ -3365,12 +4105,12 @@ const styles = {
     borderBottom: '1px solid #1b2c3b',
   },
   tabBtn: {
-    padding: '12px 8px',
+    padding: '12px 6px',
     background: 'transparent',
     border: 'none',
     borderBottom: '2px solid transparent',
     color: '#94a3b8',
-    fontSize: '13px',
+    fontSize: '12px',
     fontWeight: 600,
     cursor: 'pointer',
   },
@@ -3540,6 +4280,7 @@ const styles = {
   summaryRow: {
     display: 'flex',
     justifyContent: 'space-between',
+    gap: '8px',
     fontSize: '13px',
   },
   primaryBtn: {
