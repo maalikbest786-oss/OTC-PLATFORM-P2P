@@ -2311,6 +2311,8 @@ export default function App() {
                     stUpper === 'COMPLETED' ||
                     stUpper === 'AUTO_COMPLETED' ||
                     Boolean(tr.buyer_confirmed);
+                  const isAlreadyTransferred =
+                    Boolean(tr.seller_sent) || stUpper === 'SENT_AWAITING_BUYER';
 
                   const deadlineMs = getTradeDeadlineMs(tr);
                   const remainingMs = Math.max(0, deadlineMs - nowMs);
@@ -2341,7 +2343,7 @@ export default function App() {
                       {!isCompleted && !isDisputed && (
                         <div style={styles.timerBox}>
                           <span>
-                            {stUpper === 'SENT_AWAITING_BUYER'
+                            {isAlreadyTransferred
                               ? 'Buyer confirmation / auto-confirm countdown (2h):'
                               : 'Order settlement time remaining (2h):'}
                           </span>
@@ -2360,26 +2362,24 @@ export default function App() {
                         </div>
                       </div>
 
-                      <div>
-                        <div style={styles.kicker}>SELLER SUBMITTED TX HASH / REFERENCE</div>
-                        <div style={styles.monoBox}>{tr.tx_hash || '— Not submitted yet —'}</div>
-                      </div>
-
-                      <div>
-                        <div style={styles.kicker}>SELLER TRANSFER SCREENSHOT</div>
-                        {tr.proof_url ? (
-                          <a
-                            href={tr.proof_url}
-                            target="_blank"
-                            rel="noreferrer"
-                            style={{ color: '#5eead4', fontSize: '13px', fontWeight: 600 }}
-                          >
-                            View seller transfer screenshot →
-                          </a>
-                        ) : (
-                          <div style={styles.mutedText}>No screenshot uploaded yet.</div>
-                        )}
-                      </div>
+                      {(tr.tx_hash || tr.proof_url) && (
+                        <div style={styles.summaryBox}>
+                          <div style={styles.kicker}>SUBMITTED TRANSFER PROOF</div>
+                          {tr.tx_hash && (
+                            <div style={styles.monoBox}>{tr.tx_hash}</div>
+                          )}
+                          {tr.proof_url && (
+                            <a
+                              href={tr.proof_url}
+                              target="_blank"
+                              rel="noreferrer"
+                              style={{ color: '#5eead4', fontSize: '13px', fontWeight: 600 }}
+                            >
+                              View transfer screenshot →
+                            </a>
+                          )}
+                        </div>
+                      )}
 
                       {tr.dispute_reason && (
                         <div style={styles.bannerError}>
@@ -2387,14 +2387,14 @@ export default function App() {
                         </div>
                       )}
 
-                      {!isCompleted && !isDisputed && isSeller && (
+                      {!isCompleted && !isDisputed && isSeller && !isAlreadyTransferred && (
                         <div style={styles.formStack}>
                           <label style={styles.fieldGroup}>
                             <span style={styles.fieldLabel}>Transaction Hash / Reference</span>
                             <input
                               type="text"
                               placeholder="Enter Transaction Hash or transfer reference"
-                              value={tradeHashInputs[tr.id] ?? tr.tx_hash ?? ''}
+                              value={tradeHashInputs[tr.id] ?? ''}
                               onChange={(e) =>
                                 setTradeHashInputs((prev) => ({
                                   ...prev,
@@ -2445,6 +2445,26 @@ export default function App() {
                               Raise Dispute
                             </button>
                           </div>
+                        </div>
+                      )}
+
+                      {!isCompleted && !isDisputed && isSeller && isAlreadyTransferred && (
+                        <div style={styles.orderActions}>
+                          <span style={styles.mutedText}>
+                            Proof submitted. Waiting for buyer confirmation or 2-hour auto-confirm.
+                          </span>
+                          <button
+                            type="button"
+                            onClick={() =>
+                              setDisputeBoxOpen((prev) => ({
+                                ...prev,
+                                [tr.id]: !prev[tr.id],
+                              }))
+                            }
+                            style={styles.rejectBtn}
+                          >
+                            Raise Dispute
+                          </button>
                         </div>
                       )}
 
