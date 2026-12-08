@@ -107,6 +107,26 @@ async function insertDepositWithFallback(basePayload) {
   }
 }
 
+async function fetchUserBalanceRecord(userId) {
+  if (!userId) return null;
+
+  const { data: byId } = await supabase
+    .from('app_users')
+    .select('*')
+    .eq('id', userId)
+    .maybeSingle();
+
+  if (byId) return byId;
+
+  const { data: byUserId } = await supabase
+    .from('app_users')
+    .select('*')
+    .eq('user_id', userId)
+    .maybeSingle();
+
+  return byUserId || null;
+}
+
 export default function App() {
   const [activeTab, setActiveTab] = useState('order_book'); // 'order_book' | 'active_trades' | 'deposits' | 'admin'
   const [selectedPair, setSelectedPair] = useState(INITIAL_PAIRS[0]);
@@ -335,11 +355,7 @@ export default function App() {
           setShowKycPopup(true);
         }
 
-        const { data: userProfile } = await supabase
-          .from('app_users')
-          .select('*')
-          .eq('id', session.user.id)
-          .maybeSingle();
+        const userProfile = await fetchUserBalanceRecord(session.user.id);
 
         if (userProfile) {
           const bal =
@@ -420,7 +436,8 @@ export default function App() {
             setUsersList(appUsersRows);
             const nextMap = {};
             appUsersRows.forEach((u) => {
-              nextMap[u.id] = String(
+              const rowKey = u.id || u.user_id;
+              nextMap[rowKey] = String(
                 u.available_balance ?? u.balance ?? u.usdt_balance ?? 0
               );
             });
@@ -867,25 +884,6 @@ export default function App() {
     }
 
     const maxQty = getOrderQty(ord);
-    const priceVal = getOrderPrice(ord);
-    const ordSide = String(ord.type || ord.side || 'buy').toLowerCase();
-    const minNeededUsdt =
-      ordSide === 'buy'
-        ? Number((maxQty * priceVal + sideFee).toFixed(4))
-        : Number(sideFee.toFixed(4));
-
-    if (!isAdmin && availableBalance < minNeededUsdt) {
-      setStatusBanner({
-        type: 'error',
-        text: `Low balance: You need at least ${minNeededUsdt.toFixed(
-          2
-        )} USDT available balance to take this sell side (Current balance: ${availableBalance.toFixed(
-          2
-        )} USDT). Please deposit USDT first.`,
-      });
-      return;
-    }
-
     setSelectedOrderToTake(ord);
     setTakeQuantity(maxQty > 0 ? String(maxQty) : '');
     setStatusBanner(null);
@@ -922,19 +920,15 @@ export default function App() {
       selectedOrderToTake.type || selectedOrderToTake.side || 'buy'
     ).toLowerCase();
     const takenUsdt = Number((requestedQty * priceVal).toFixed(4));
-    const requiredUsdt =
-      orderSideVal === 'buy'
-        ? Number((takenUsdt + sideFee).toFixed(4))
-        : Number(sideFee.toFixed(4));
 
-    if (!isAdmin && availableBalance < requiredUsdt) {
+    if (!isAdmin && orderSideVal === 'buy' && availableBalance < takenUsdt) {
       setStatusBanner({
         type: 'error',
-        text: `Low balance: Required ${requiredUsdt.toFixed(
+        text: `Low balance: Selected order amount is ${takenUsdt.toFixed(
           2
-        )} USDT, but your available balance is ${availableBalance.toFixed(
+        )} USDT, which exceeds your available balance (${availableBalance.toFixed(
           2
-        )} USDT. Please deposit USDT before taking a sell order.`,
+        )} USDT). Please select ${availableBalance.toFixed(2)} USDT or less.`,
       });
       return;
     }
@@ -1261,6 +1255,9 @@ export default function App() {
 
   async function handleAdminDepositAction(dep, nextStatus) {
     if (!isAdmin) return;
+    const currentStatus = String(dep.status || 'PENDING').toUpperCase();
+    if (currentStatus === nextStatus) return;
+
     setUpdatingAdmin(true);
     setStatusBanner(null);
 
@@ -1272,13 +1269,10 @@ export default function App() {
 
       if (depErr) throw depErr;
 
-      if (nextStatus === 'APPROVED' && dep.user_id) {
+      let balanceMsg = '';
+      if (nextStatus === 'APPROVED' && currentStatus !== 'APPROVED' && dep.user_id) {
         const depositAmt = getDepositAmount(dep);
-        const { data: profile } = await supabase
-          .from('app_users')
-          .select('*')
-          .eq('id', dep.user_id)
-          .maybeSingle();
+        const profile = await fetchUserBalanceRecord(dep.user_id);
 
         const currentBal =
           Number(
@@ -1287,30 +1281,53 @@ export default function App() {
         const updatedBal = Number((currentBal + depositAmt).toFixed(4));
 
         if (profile) {
-          await supabase
+          const matchCol = profile.id === dep.user_id ? 'id' : 'user_id';
+          const matchVal = profile.id === dep.user_id ? profile.id : profile.user_id;
+
+          const { error: balUpdErr } = await supabase
             .from('app_users')
             .update({
               available_balance: updatedBal,
               balance: updatedBal,
               usdt_balance: updatedBal,
             })
-            .eq('id', dep.user_id);
+            .eq(matchCol, matchVal);
+
+          if (balUpdErr) throw balUpdErr;
         } else {
-          await supabase.from('app_users').insert([
+          const { error: balInsErr } = await supabase.from('app_users').insert([
             {
               id: dep.user_id,
+              user_id: dep.user_id,
               email: dep.user_email || '',
               available_balance: updatedBal,
               balance: updatedBal,
               usdt_balance: updatedBal,
             },
           ]);
+
+          if (balInsErr) {
+            const { error: fallbackInsErr } = await supabase.from('app_users').insert([
+              {
+                id: dep.user_id,
+                email: dep.user_email || '',
+                available_balance: updatedBal,
+                balance: updatedBal,
+                usdt_balance: updatedBal,
+              },
+            ]);
+            if (fallbackInsErr) throw fallbackInsErr;
+          }
         }
+
+        balanceMsg = ` · Added ${depositAmt.toFixed(2)} USDT (New balance: ${updatedBal.toFixed(
+          2
+        )} USDT)`;
       }
 
       setStatusBanner({
         type: 'success',
-        text: `Deposit marked as ${nextStatus}.`,
+        text: `Deposit marked as ${nextStatus}${balanceMsg}.`,
       });
       await loadExchangeData();
     } catch (err) {
@@ -1323,9 +1340,10 @@ export default function App() {
     }
   }
 
-  async function handleAdminSaveBalance(userId) {
+  async function handleAdminSaveBalance(userRow) {
     if (!isAdmin) return;
-    const rawVal = parseFloat(balanceInputs[userId]);
+    const rowKey = userRow.id || userRow.user_id;
+    const rawVal = parseFloat(balanceInputs[rowKey]);
     if (Number.isNaN(rawVal) || rawVal < 0) {
       setStatusBanner({
         type: 'error',
@@ -1338,6 +1356,9 @@ export default function App() {
     setStatusBanner(null);
 
     try {
+      const matchCol = userRow.id ? 'id' : 'user_id';
+      const matchVal = userRow.id || userRow.user_id;
+
       const { error } = await supabase
         .from('app_users')
         .update({
@@ -1345,7 +1366,7 @@ export default function App() {
           balance: rawVal,
           usdt_balance: rawVal,
         })
-        .eq('id', userId);
+        .eq(matchCol, matchVal);
 
       if (error) throw error;
 
@@ -1845,7 +1866,8 @@ export default function App() {
 
                 <div style={styles.mutedText}>
                   Available quantity: <strong>{getOrderQty(selectedOrderToTake)}</strong> · Rate:{' '}
-                  <strong>{getOrderPrice(selectedOrderToTake).toFixed(4)} USDT</strong>
+                  <strong>{getOrderPrice(selectedOrderToTake).toFixed(4)} USDT</strong> · Your
+                  Balance: <strong>{availableBalance.toFixed(2)} USDT</strong>
                 </div>
 
                 <label style={styles.fieldGroup}>
@@ -2417,69 +2439,82 @@ export default function App() {
                 <p style={styles.mutedText}>No KYC submissions yet.</p>
               ) : (
                 <div style={styles.listStack}>
-                  {kycSubmissionsAdmin.map((kycItem) => (
-                    <div key={kycItem.id} style={styles.adminItemCard}>
-                      <div>
-                        <strong>
-                          {kycItem.full_name || 'User'} · ID: {kycItem.id_number || '—'} (
-                          {kycItem.status || 'PENDING'})
-                        </strong>
-                        <div style={styles.mutedText}>
-                          Email: {kycItem.user_email || kycItem.user_id}
+                  {kycSubmissionsAdmin.map((kycItem) => {
+                    const kycSt = String(kycItem.status || 'PENDING').toUpperCase();
+                    return (
+                      <div key={kycItem.id} style={styles.adminItemCard}>
+                        <div>
+                          <strong>
+                            {kycItem.full_name || 'User'} · ID: {kycItem.id_number || '—'} (
+                            {kycSt})
+                          </strong>
+                          <div style={styles.mutedText}>
+                            Email: {kycItem.user_email || kycItem.user_id}
+                          </div>
+                          <div style={styles.orderActions}>
+                            {kycItem.front_id_url && (
+                              <a
+                                href={kycItem.front_id_url}
+                                target="_blank"
+                                rel="noreferrer"
+                                style={{ color: '#5eead4', fontSize: '12px' }}
+                              >
+                                Front ID
+                              </a>
+                            )}
+                            {kycItem.back_id_url && (
+                              <a
+                                href={kycItem.back_id_url}
+                                target="_blank"
+                                rel="noreferrer"
+                                style={{ color: '#5eead4', fontSize: '12px' }}
+                              >
+                                Back ID
+                              </a>
+                            )}
+                            {kycItem.selfie_url && (
+                              <a
+                                href={kycItem.selfie_url}
+                                target="_blank"
+                                rel="noreferrer"
+                                style={{ color: '#5eead4', fontSize: '12px' }}
+                              >
+                                Selfie
+                              </a>
+                            )}
+                          </div>
                         </div>
                         <div style={styles.orderActions}>
-                          {kycItem.front_id_url && (
-                            <a
-                              href={kycItem.front_id_url}
-                              target="_blank"
-                              rel="noreferrer"
-                              style={{ color: '#5eead4', fontSize: '12px' }}
-                            >
-                              Front ID
-                            </a>
-                          )}
-                          {kycItem.back_id_url && (
-                            <a
-                              href={kycItem.back_id_url}
-                              target="_blank"
-                              rel="noreferrer"
-                              style={{ color: '#5eead4', fontSize: '12px' }}
-                            >
-                              Back ID
-                            </a>
-                          )}
-                          {kycItem.selfie_url && (
-                            <a
-                              href={kycItem.selfie_url}
-                              target="_blank"
-                              rel="noreferrer"
-                              style={{ color: '#5eead4', fontSize: '12px' }}
-                            >
-                              Selfie
-                            </a>
+                          {kycSt === 'APPROVED' ? (
+                            <span style={styles.statusPill}>APPROVED</span>
+                          ) : kycSt === 'REJECTED' ? (
+                            <span style={{ ...styles.statusPill, ...styles.disputeBadge }}>
+                              REJECTED
+                            </span>
+                          ) : (
+                            <>
+                              <button
+                                type="button"
+                                disabled={updatingAdmin}
+                                onClick={() => handleAdminKycAction(kycItem, 'APPROVED')}
+                                style={styles.approveBtn}
+                              >
+                                Approve KYC
+                              </button>
+                              <button
+                                type="button"
+                                disabled={updatingAdmin}
+                                onClick={() => handleAdminKycAction(kycItem, 'REJECTED')}
+                                style={styles.rejectBtn}
+                              >
+                                Reject
+                              </button>
+                            </>
                           )}
                         </div>
                       </div>
-                      <div style={styles.orderActions}>
-                        <button
-                          type="button"
-                          disabled={updatingAdmin}
-                          onClick={() => handleAdminKycAction(kycItem, 'APPROVED')}
-                          style={styles.approveBtn}
-                        >
-                          Approve KYC
-                        </button>
-                        <button
-                          type="button"
-                          disabled={updatingAdmin}
-                          onClick={() => handleAdminKycAction(kycItem, 'REJECTED')}
-                          style={styles.rejectBtn}
-                        >
-                          Reject
-                        </button>
-                      </div>
-                    </div>
-                  ))}
+                    );
+                  })}
                 </div>
               )}
             </div>
@@ -2491,52 +2526,69 @@ export default function App() {
                 <p style={styles.mutedText}>No matched trades yet.</p>
               ) : (
                 <div style={styles.listStack}>
-                  {allTradesAdmin.map((tItem) => (
-                    <div key={tItem.id} style={styles.adminItemCard}>
-                      <div>
-                        <strong>
-                          {tItem.pair} · {Number(tItem.quantity || 0)} coins ({tItem.status})
-                        </strong>
-                        <div style={styles.mutedText}>
-                          Hash: {tItem.tx_hash || '—'} · Total:{' '}
-                          {Number(tItem.total_usdt || 0).toFixed(2)} USDT
-                        </div>
-                        {tItem.dispute_reason && (
-                          <div style={{ color: '#fda4af', fontSize: '12px' }}>
-                            Dispute: {tItem.dispute_reason}
+                  {allTradesAdmin.map((tItem) => {
+                    const trSt = String(tItem.status || '').toUpperCase();
+                    const isDone = trSt === 'COMPLETED' || trSt === 'CANCELLED';
+                    return (
+                      <div key={tItem.id} style={styles.adminItemCard}>
+                        <div>
+                          <strong>
+                            {tItem.pair} · {Number(tItem.quantity || 0)} coins ({tItem.status})
+                          </strong>
+                          <div style={styles.mutedText}>
+                            Hash: {tItem.tx_hash || '—'} · Total:{' '}
+                            {Number(tItem.total_usdt || 0).toFixed(2)} USDT
                           </div>
-                        )}
-                        {tItem.proof_url && (
-                          <a
-                            href={tItem.proof_url}
-                            target="_blank"
-                            rel="noreferrer"
-                            style={{ color: '#5eead4', fontSize: '12px' }}
-                          >
-                            Open screenshot proof
-                          </a>
-                        )}
+                          {tItem.dispute_reason && (
+                            <div style={{ color: '#fda4af', fontSize: '12px' }}>
+                              Dispute: {tItem.dispute_reason}
+                            </div>
+                          )}
+                          {tItem.proof_url && (
+                            <a
+                              href={tItem.proof_url}
+                              target="_blank"
+                              rel="noreferrer"
+                              style={{ color: '#5eead4', fontSize: '12px' }}
+                            >
+                              Open screenshot proof
+                            </a>
+                          )}
+                        </div>
+                        <div style={styles.orderActions}>
+                          {isDone ? (
+                            <span
+                              style={{
+                                ...styles.statusPill,
+                                ...(trSt === 'CANCELLED' ? styles.disputeBadge : {}),
+                              }}
+                            >
+                              {trSt}
+                            </span>
+                          ) : (
+                            <>
+                              <button
+                                type="button"
+                                disabled={updatingAdmin}
+                                onClick={() => handleAdminResolveTrade(tItem.id, 'COMPLETED')}
+                                style={styles.approveBtn}
+                              >
+                                Complete
+                              </button>
+                              <button
+                                type="button"
+                                disabled={updatingAdmin}
+                                onClick={() => handleAdminResolveTrade(tItem.id, 'CANCELLED')}
+                                style={styles.rejectBtn}
+                              >
+                                Cancel
+                              </button>
+                            </>
+                          )}
+                        </div>
                       </div>
-                      <div style={styles.orderActions}>
-                        <button
-                          type="button"
-                          disabled={updatingAdmin}
-                          onClick={() => handleAdminResolveTrade(tItem.id, 'COMPLETED')}
-                          style={styles.approveBtn}
-                        >
-                          Complete
-                        </button>
-                        <button
-                          type="button"
-                          disabled={updatingAdmin}
-                          onClick={() => handleAdminResolveTrade(tItem.id, 'CANCELLED')}
-                          style={styles.rejectBtn}
-                        >
-                          Cancel
-                        </button>
-                      </div>
-                    </div>
-                  ))}
+                    );
+                  })}
                 </div>
               )}
             </div>
@@ -2548,50 +2600,66 @@ export default function App() {
                 <p style={styles.mutedText}>No deposit records found.</p>
               ) : (
                 <div style={styles.listStack}>
-                  {pendingDeposits.map((dep) => (
-                    <div key={dep.id} style={styles.adminItemCard}>
-                      <div>
-                        <strong>
-                          {getDepositAmount(dep).toFixed(2)} USDT · {dep.status || 'PENDING'}
-                        </strong>
-                        <div style={styles.mutedText}>
-                          User: {dep.user_email || dep.user_name || dep.user_id || '—'} · Ref:{' '}
-                          {dep.tx_reference || dep.hash_id || '—'}
-                        </div>
-                        {dep.proof_url && (
-                          <div style={styles.helperText}>
-                            Proof:{' '}
-                            <a
-                              href={dep.proof_url}
-                              target="_blank"
-                              rel="noreferrer"
-                              style={{ color: '#5eead4' }}
-                            >
-                              Open receipt
-                            </a>
+                  {pendingDeposits.map((dep) => {
+                    const depStatus = String(dep.status || 'PENDING').toUpperCase();
+                    const isApproved = depStatus === 'APPROVED';
+                    const isRejected = depStatus === 'REJECTED';
+
+                    return (
+                      <div key={dep.id} style={styles.adminItemCard}>
+                        <div>
+                          <strong>
+                            {getDepositAmount(dep).toFixed(2)} USDT · {depStatus}
+                          </strong>
+                          <div style={styles.mutedText}>
+                            User: {dep.user_email || dep.user_name || dep.user_id || '—'} · Ref:{' '}
+                            {dep.tx_reference || dep.hash_id || '—'}
                           </div>
-                        )}
+                          {dep.proof_url && (
+                            <div style={styles.helperText}>
+                              Proof:{' '}
+                              <a
+                                href={dep.proof_url}
+                                target="_blank"
+                                rel="noreferrer"
+                                style={{ color: '#5eead4' }}
+                              >
+                                Open receipt
+                              </a>
+                            </div>
+                          )}
+                        </div>
+                        <div style={styles.orderActions}>
+                          {isApproved ? (
+                            <span style={styles.statusPill}>APPROVED</span>
+                          ) : isRejected ? (
+                            <span style={{ ...styles.statusPill, ...styles.disputeBadge }}>
+                              REJECTED
+                            </span>
+                          ) : (
+                            <>
+                              <button
+                                type="button"
+                                disabled={updatingAdmin}
+                                onClick={() => handleAdminDepositAction(dep, 'APPROVED')}
+                                style={styles.approveBtn}
+                              >
+                                Approve
+                              </button>
+                              <button
+                                type="button"
+                                disabled={updatingAdmin}
+                                onClick={() => handleAdminDepositAction(dep, 'REJECTED')}
+                                style={styles.rejectBtn}
+                              >
+                                Reject
+                              </button>
+                            </>
+                          )}
+                        </div>
                       </div>
-                      <div style={styles.orderActions}>
-                        <button
-                          type="button"
-                          disabled={updatingAdmin}
-                          onClick={() => handleAdminDepositAction(dep, 'APPROVED')}
-                          style={styles.approveBtn}
-                        >
-                          Approve
-                        </button>
-                        <button
-                          type="button"
-                          disabled={updatingAdmin}
-                          onClick={() => handleAdminDepositAction(dep, 'REJECTED')}
-                          style={styles.rejectBtn}
-                        >
-                          Reject
-                        </button>
-                      </div>
-                    </div>
-                  ))}
+                    );
+                  })}
                 </div>
               )}
             </div>
@@ -2603,36 +2671,39 @@ export default function App() {
                 <p style={styles.mutedText}>No profiles found in app_users.</p>
               ) : (
                 <div style={styles.listStack}>
-                  {usersList.map((u) => (
-                    <div key={u.id} style={styles.adminItemCard}>
-                      <div>
-                        <strong>{u.email || u.id}</strong>
-                        <div style={styles.mutedText}>ID: {u.id}</div>
+                  {usersList.map((u) => {
+                    const rowKey = u.id || u.user_id;
+                    return (
+                      <div key={rowKey} style={styles.adminItemCard}>
+                        <div>
+                          <strong>{u.email || rowKey}</strong>
+                          <div style={styles.mutedText}>ID: {rowKey}</div>
+                        </div>
+                        <div style={styles.orderActions}>
+                          <input
+                            type="number"
+                            step="any"
+                            value={balanceInputs[rowKey] ?? '0'}
+                            onChange={(e) =>
+                              setBalanceInputs((prev) => ({
+                                ...prev,
+                                [rowKey]: e.target.value,
+                              }))
+                            }
+                            style={styles.balanceInputCompact}
+                          />
+                          <button
+                            type="button"
+                            disabled={updatingAdmin}
+                            onClick={() => handleAdminSaveBalance(u)}
+                            style={styles.secondaryBtn}
+                          >
+                            Save
+                          </button>
+                        </div>
                       </div>
-                      <div style={styles.orderActions}>
-                        <input
-                          type="number"
-                          step="any"
-                          value={balanceInputs[u.id] ?? '0'}
-                          onChange={(e) =>
-                            setBalanceInputs((prev) => ({
-                              ...prev,
-                              [u.id]: e.target.value,
-                            }))
-                          }
-                          style={styles.balanceInputCompact}
-                        />
-                        <button
-                          type="button"
-                          disabled={updatingAdmin}
-                          onClick={() => handleAdminSaveBalance(u.id)}
-                          style={styles.secondaryBtn}
-                        >
-                          Save
-                        </button>
-                      </div>
-                    </div>
-                  ))}
+                    );
+                  })}
                 </div>
               )}
             </div>
