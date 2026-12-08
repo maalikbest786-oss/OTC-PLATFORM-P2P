@@ -1,4 +1,4 @@
-import React, { useEffect, useMemo, useState } from 'react';
+import React, { useEffect, useMemo, useRef, useState } from 'react';
 import { createClient } from '@supabase/supabase-js';
 
 const SUPABASE_URL = 'https://wobyttuvrgrzjyakvhkk.supabase.co';
@@ -300,7 +300,7 @@ async function sendEmailNotification(toEmail, subject, message) {
       },
     });
   } catch {
-    // Edge function optional until deployed; in-app popup alerts still work immediately
+    // Edge function optional until deployed
   }
 }
 
@@ -319,6 +319,7 @@ export default function App() {
   const [orderSide, setOrderSide] = useState('buy');
   const [session, setSession] = useState(null);
   const [nowMs, setNowMs] = useState(() => Date.now());
+  const seenTradeEventsRef = useRef(new Set());
 
   const [feeUsdt, setFeeUsdt] = useState(() => {
     try {
@@ -422,6 +423,7 @@ export default function App() {
 
   const [tradeHashInputs, setTradeHashInputs] = useState({});
   const [tradeProofFiles, setTradeProofFiles] = useState({});
+  const [disputeReasonInputs, setDisputeReasonInputs] = useState({});
   const [submittingTradeAction, setSubmittingTradeAction] = useState(null);
   const [autoCompletingIds, setAutoCompletingIds] = useState({});
 
@@ -451,7 +453,9 @@ export default function App() {
 
   const isDisputeSuspended = useMemo(() => {
     if (isAdmin) return false;
-    const explicitFlag = Boolean(profileRecord?.is_suspended || profileRecord?.suspended_by_disputes);
+    const explicitFlag = Boolean(
+      profileRecord?.is_suspended || profileRecord?.suspended_by_disputes
+    );
     return explicitFlag || currentUserStats.disputes >= MAX_DISPUTES_BEFORE_SUSPEND;
   }, [isAdmin, profileRecord, currentUserStats.disputes]);
 
@@ -469,6 +473,46 @@ export default function App() {
   function triggerAlert(type, title, text) {
     setStatusBanner({ type, text });
     setPopupAlert({ type, title, text });
+  }
+
+  function showLiveTradeAlert(row, currentUserId) {
+    if (!row?.id || !currentUserId) return;
+    const st = String(row.status || '').toUpperCase();
+    const eventKey = `${row.id}_${st}_${Boolean(row.seller_sent)}_${Boolean(
+      row.buyer_confirmed
+    )}`;
+    if (seenTradeEventsRef.current.has(eventKey)) return;
+    seenTradeEventsRef.current.add(eventKey);
+
+    if (row.seller_id === currentUserId && st === 'AWAITING_TRANSFER_FROM_SELLER') {
+      setPopupAlert({
+        type: 'success',
+        title: 'Order Picked — Send Transfer Proof',
+        text: `Buyer picked ${row.quantity || ''} coins (${Number(
+          row.total_usdt || 0
+        ).toFixed(2)} USDT) on ${row.pair || ''}. Submit Hash + Screenshot in Active Trades.`,
+      });
+    } else if (
+      row.buyer_id === currentUserId &&
+      (st === 'TRANSFERRED' || Boolean(row.seller_sent))
+    ) {
+      setPopupAlert({
+        type: 'success',
+        title: 'Seller Marked Transferred',
+        text: `Seller submitted transfer proof for ${row.quantity || ''} coins on ${
+          row.pair || ''
+        }. Confirm in Active Trades or it auto-completes in 2h.`,
+      });
+    } else if (
+      (row.buyer_id === currentUserId || row.seller_id === currentUserId) &&
+      (st === 'COMPLETED' || st === 'AUTO_COMPLETED')
+    ) {
+      setPopupAlert({
+        type: 'success',
+        title: 'Trade Completed',
+        text: `${row.pair || ''} (${row.quantity || ''} coins) is ${st}.`,
+      });
+    }
   }
 
   function getOrderCreatorFullName(ord) {
@@ -714,7 +758,7 @@ export default function App() {
   }
 
   useEffect(() => {
-    loadExchangeData();
+    loadExchangeData({ notifyOnChange: false });
   }, [session?.user?.id, session?.user?.email, selectedPair, pairs]);
 
   useEffect(() => {
@@ -724,52 +768,23 @@ export default function App() {
       .channel(`user_alerts_${session.user.id}`)
       .on(
         'postgres_changes',
-        { event: 'INSERT', schema: 'public', table: 'trades' },
+        { event: '*', schema: 'public', table: 'trades' },
         (payload) => {
           const row = payload.new || {};
           if (row.seller_id === session.user.id || row.buyer_id === session.user.id) {
-            const roleLabel =
-              row.seller_id === session.user.id
-                ? 'A buyer picked your sell order!'
-                : 'A seller matched with your buy order!';
-            setPopupAlert({
-              type: 'success',
-              title: 'New Trade Matched',
-              text: `${roleLabel} ${row.pair || ''} · ${row.quantity || ''} coins (${Number(
-                row.total_usdt || 0
-              ).toFixed(2)} USDT). Open Active Trades to proceed.`,
-            });
-            loadExchangeData();
-          }
-        }
-      )
-      .on(
-        'postgres_changes',
-        { event: 'UPDATE', schema: 'public', table: 'trades' },
-        (payload) => {
-          const row = payload.new || {};
-          if (row.buyer_id === session.user.id || row.seller_id === session.user.id) {
-            const st = String(row.status || '').toUpperCase();
-            if (st === 'TRANSFERRED' && row.buyer_id === session.user.id) {
-              setPopupAlert({
-                type: 'success',
-                title: 'Seller Sent Transfer Proof',
-                text: `Seller marked ${row.pair || ''} (${row.quantity || ''} coins) as TRANSFERRED. Please verify and confirm within 2 hours.`,
-              });
-            } else if (st === 'COMPLETED' || st === 'AUTO_COMPLETED') {
-              setPopupAlert({
-                type: 'success',
-                title: 'Trade Completed',
-                text: `Trade for ${row.pair || ''} (${row.quantity || ''} coins) is now ${st} and balances are updated.`,
-              });
-            }
-            loadExchangeData();
+            showLiveTradeAlert(row, session.user.id);
+            loadExchangeData({ notifyOnChange: false });
           }
         }
       )
       .subscribe();
 
+    const pollTimer = setInterval(() => {
+      loadExchangeData({ notifyOnChange: true });
+    }, 4000);
+
     return () => {
+      clearInterval(pollTimer);
       supabase.removeChannel(channel);
     };
   }, [session?.user?.id]);
@@ -944,7 +959,7 @@ export default function App() {
               'Auto-Completed (2h Timer)',
               `2-hour timer expired on ${tr.pair || 'trade'} — auto-confirmed and settled.`
             );
-            loadExchangeData();
+            loadExchangeData({ notifyOnChange: false });
           })
           .catch(() => {})
           .finally(() => {
@@ -990,8 +1005,10 @@ export default function App() {
     return pubFallback?.publicUrl || null;
   }
 
-  async function loadExchangeData() {
-    setLoadingData(true);
+  async function loadExchangeData({ notifyOnChange = false } = {}) {
+    if (!notifyOnChange) {
+      setLoadingData(true);
+    }
     try {
       const kycMap = {};
       const usersMap = {};
@@ -1023,7 +1040,6 @@ export default function App() {
         });
       }
 
-      // Compute completion % and dispute count per user across trades
       const { data: allTradesForStats } = await supabase
         .from('trades')
         .select('id, buyer_id, seller_id, status, buyer_confirmed, dispute_against_user_id');
@@ -1188,6 +1204,10 @@ export default function App() {
           .or(`buyer_id.eq.${session.user.id},seller_id.eq.${session.user.id}`)
           .order('created_at', { ascending: false });
 
+        if (notifyOnChange && Array.isArray(matchedTrades)) {
+          matchedTrades.forEach((row) => showLiveTradeAlert(row, session.user.id));
+        }
+
         const { data: userOrders } = await supabase
           .from('orders')
           .select('*')
@@ -1290,7 +1310,66 @@ export default function App() {
         text: err?.message || 'Unable to load data from Supabase.',
       });
     } finally {
-      setLoadingData(false);
+      if (!notifyOnChange) {
+        setLoadingData(false);
+      }
+    }
+  }
+
+  async function handleRaiseDispute(tr) {
+    if (!session?.user?.id || !isKycApproved) return;
+    const reason = (disputeReasonInputs[tr.id] || '').trim();
+    if (!reason) {
+      triggerAlert(
+        'error',
+        'Dispute Reason Required',
+        'Please describe the transfer/hash issue before raising a dispute.'
+      );
+      return;
+    }
+
+    const counterpartId =
+      tr.seller_id === session.user.id ? tr.buyer_id : tr.seller_id;
+
+    setSubmittingTradeAction(tr.id);
+    try {
+      await updateWithFallback('trades', 'id', tr.id, {
+        status: 'DISPUTED',
+        dispute_reason: reason,
+        dispute_raised_by: session.user.id,
+        dispute_against_user_id: counterpartId || null,
+        updated_at: new Date().toISOString(),
+      });
+
+      const counterpartDisputes =
+        (counterpartId ? userStatsById[counterpartId]?.disputes || 0 : 0) + 1;
+      if (counterpartId && counterpartDisputes >= MAX_DISPUTES_BEFORE_SUSPEND) {
+        const cpProfile = await fetchUserBalanceRecord(counterpartId, null);
+        if (cpProfile?.id) {
+          await updateWithFallback('app_users', 'id', cpProfile.id, {
+            is_suspended: true,
+            suspended_by_disputes: true,
+          });
+        }
+      }
+
+      await sendEmailNotification(
+        ADMIN_EMAIL,
+        `Trade Disputed (${tr.pair || 'P2P'})`,
+        `Dispute raised on trade ${tr.id} (${tr.pair || ''}). Reason: "${reason}".`
+      );
+
+      setDisputeReasonInputs((prev) => ({ ...prev, [tr.id]: '' }));
+      triggerAlert(
+        'success',
+        'Dispute Raised',
+        'Dispute submitted to Admin for review.'
+      );
+      await loadExchangeData({ notifyOnChange: false });
+    } catch (err) {
+      triggerAlert('error', 'Dispute Failed', err?.message || 'Failed to raise dispute.');
+    } finally {
+      setSubmittingTradeAction(null);
     }
   }
 
@@ -1334,7 +1413,7 @@ export default function App() {
         'Last Appeal Sent',
         'Your final appeal has been submitted to Admin for review.'
       );
-      await loadExchangeData();
+      await loadExchangeData({ notifyOnChange: false });
     } catch (err) {
       triggerAlert('error', 'Appeal Failed', err?.message || 'Failed to submit appeal.');
     } finally {
@@ -1360,7 +1439,7 @@ export default function App() {
         );
       }
       triggerAlert('success', 'User Reinstated', 'Account suspension lifted.');
-      await loadExchangeData();
+      await loadExchangeData({ notifyOnChange: false });
     } catch (err) {
       triggerAlert('error', 'Reinstate Failed', err?.message || 'Failed to reinstate user.');
     } finally {
@@ -1430,7 +1509,7 @@ export default function App() {
         'Profile Updated',
         'Profile updated (name, avatar & BEP20 address saved).'
       );
-      await loadExchangeData();
+      await loadExchangeData({ notifyOnChange: false });
     } catch (err) {
       triggerAlert('error', 'Profile Error', err?.message || 'Failed to save profile.');
     } finally {
@@ -1553,7 +1632,7 @@ export default function App() {
           2
         )} USDT (Fee: ${withdrawFeeUsdt.toFixed(4)} USDT) sent to Admin for manual payout & approval.`
       );
-      await loadExchangeData();
+      await loadExchangeData({ notifyOnChange: false });
     } catch (err) {
       triggerAlert(
         'error',
@@ -1598,7 +1677,7 @@ export default function App() {
         'Withdrawal Approved',
         `Approved (${totalDeduct.toFixed(4)} USDT) for ${wd.user_email || wd.user_name || 'user'}. Moved to history.`
       );
-      await loadExchangeData();
+      await loadExchangeData({ notifyOnChange: false });
     } catch (err) {
       triggerAlert('error', 'Approval Failed', err?.message || 'Failed to approve withdrawal.');
     } finally {
@@ -1626,7 +1705,7 @@ export default function App() {
       }
 
       triggerAlert('success', 'Withdrawal Rejected', 'Withdrawal request rejected and moved to history.');
-      await loadExchangeData();
+      await loadExchangeData({ notifyOnChange: false });
     } catch (err) {
       triggerAlert('error', 'Reject Failed', err?.message || 'Failed to reject withdrawal.');
     } finally {
@@ -1636,6 +1715,20 @@ export default function App() {
 
   async function handleCancelTradeWithLimit(tr) {
     if (!session?.user?.id || !isKycApproved) return;
+
+    const isAlreadyTransferred =
+      Boolean(tr.seller_sent) ||
+      String(tr.status || '').toUpperCase() === 'TRANSFERRED' ||
+      String(tr.status || '').toUpperCase() === 'SENT_AWAITING_BUYER';
+
+    if (isAlreadyTransferred) {
+      triggerAlert(
+        'error',
+        'Cancel Locked After Transfer',
+        'Trade cannot be cancelled after seller marks Transferred.'
+      );
+      return;
+    }
 
     const currentNow = Date.now();
     if (isSuspended) {
@@ -1709,7 +1802,7 @@ export default function App() {
           ? `Trade cancelled (${updatedCancels.length}/${MAX_CANCELS_PER_24H} in 24h). Account suspended for 24 hours.`
           : `Trade cancelled (${updatedCancels.length}/${MAX_CANCELS_PER_24H} cancellations used in 24h). Balance updated immediately.`
       );
-      await loadExchangeData();
+      await loadExchangeData({ notifyOnChange: false });
     } catch (err) {
       triggerAlert('error', 'Cancel Failed', err?.message || 'Failed to cancel trade.');
     } finally {
@@ -1975,7 +2068,7 @@ export default function App() {
         'KYC Submitted',
         'KYC Submitted — Waiting for Admin Approval. Trades remain locked until approved.'
       );
-      await loadExchangeData();
+      await loadExchangeData({ notifyOnChange: false });
     } catch (err) {
       triggerAlert('error', 'KYC Upload Error', err?.message || 'Failed to submit KYC documents.');
     } finally {
@@ -2007,7 +2100,7 @@ export default function App() {
         `KYC ${nextStatus}`,
         `KYC marked as ${nextStatus} for ${kycItem.full_name || kycItem.user_email || kycItem.user_id}. Moved to history.`
       );
-      await loadExchangeData();
+      await loadExchangeData({ notifyOnChange: false });
     } catch (err) {
       triggerAlert('error', 'KYC Update Failed', err?.message || 'Failed to update KYC status.');
     } finally {
@@ -2112,7 +2205,7 @@ export default function App() {
         'Order Posted',
         `${orderSide === 'buy' ? 'Buy' : 'Sell'} order posted for ${selectedPair} under ${fullKycName}.`
       );
-      await loadExchangeData();
+      await loadExchangeData({ notifyOnChange: false });
     } catch (err) {
       triggerAlert('error', 'Order Failed', err?.message || 'Failed to post order.');
     } finally {
@@ -2261,8 +2354,13 @@ export default function App() {
       });
 
       const nowIso = new Date().toISOString();
+      const newTradeId = generateUuid();
+      seenTradeEventsRef.current.add(
+        `${newTradeId}_AWAITING_TRANSFER_FROM_SELLER_false_false`
+      );
+
       await insertWithFallback('trades', {
-        id: generateUuid(),
+        id: newTradeId,
         order_id: selectedOrderToTake.id,
         pair: selectedOrderToTake.pair || selectedPair,
         side: orderSideVal,
@@ -2304,7 +2402,7 @@ export default function App() {
           (selectedOrderToTake.pair || selectedPair).split('/')[0]
         }. Counterparty notified to send/confirm within 2 hours.`
       );
-      await loadExchangeData();
+      await loadExchangeData({ notifyOnChange: false });
     } catch (err) {
       triggerAlert('error', 'Take Order Failed', err?.message || 'Failed to accept order quantity.');
     } finally {
@@ -2337,6 +2435,8 @@ export default function App() {
       const uploadedUrl = await uploadProofWithFallback(fileVal, path);
 
       const sentAtIso = new Date().toISOString();
+      seenTradeEventsRef.current.add(`${tr.id}_TRANSFERRED_true_false`);
+
       await updateWithFallback('trades', 'id', tr.id, {
         tx_hash: hashVal,
         proof_url: uploadedUrl,
@@ -2360,9 +2460,9 @@ export default function App() {
       triggerAlert(
         'success',
         'Transferred & Buyer Notified',
-        'Marked as TRANSFERRED. Buyer alert sent to verify and confirm trade.'
+        'Marked as TRANSFERRED. Cancel option is now locked; buyer has 2h to confirm or auto-complete.'
       );
-      await loadExchangeData();
+      await loadExchangeData({ notifyOnChange: false });
     } catch (err) {
       triggerAlert('error', 'Proof Error', err?.message || 'Failed to submit transfer proof.');
     } finally {
@@ -2381,13 +2481,14 @@ export default function App() {
     setStatusBanner(null);
 
     try {
+      seenTradeEventsRef.current.add(`${tr.id}_COMPLETED_true_true`);
       await finalizeTradeSettlement(tr, 'CONFIRMED');
       triggerAlert(
         'success',
         'Deal Completed',
         'Trade confirmed and completed. Balance and escrow updated immediately.'
       );
-      await loadExchangeData();
+      await loadExchangeData({ notifyOnChange: false });
     } catch (err) {
       triggerAlert('error', 'Confirm Failed', err?.message || 'Failed to confirm trade.');
     } finally {
@@ -2416,7 +2517,7 @@ export default function App() {
         `Trade ${nextStatus}`,
         `Trade resolved as ${nextStatus} and moved to history.`
       );
-      await loadExchangeData();
+      await loadExchangeData({ notifyOnChange: false });
     } catch (err) {
       triggerAlert('error', 'Resolve Failed', err?.message || 'Failed to update trade status.');
     } finally {
@@ -2497,7 +2598,7 @@ export default function App() {
       setTxReference('');
       setReceiptFile(null);
       triggerAlert('success', 'Deposit Submitted', 'Deposit submitted for review.');
-      await loadExchangeData();
+      await loadExchangeData({ notifyOnChange: false });
     } catch (err) {
       triggerAlert('error', 'Deposit Error', err?.message || 'Failed to submit deposit.');
     } finally {
@@ -2555,7 +2656,7 @@ export default function App() {
           ? `Deposit APPROVED (${depositAmt.toFixed(2)} USDT). Moved to history.`
           : `Deposit marked as ${finalStatus}. Moved to history.`
       );
-      await loadExchangeData();
+      await loadExchangeData({ notifyOnChange: false });
     } catch (err) {
       triggerAlert('error', 'Deposit Action Failed', err?.message || 'Admin deposit action failed.');
     } finally {
@@ -2591,7 +2692,7 @@ export default function App() {
       await updateWithFallback('app_users', 'id', rowKey, balancePayload);
 
       triggerAlert('success', 'Balance Updated', 'User balance updated.');
-      await loadExchangeData();
+      await loadExchangeData({ notifyOnChange: false });
     } catch (err) {
       triggerAlert('error', 'Balance Error', err?.message || 'Failed to update balance.');
     } finally {
@@ -2607,22 +2708,14 @@ export default function App() {
   return (
     <div style={styles.page}>
       {popupAlert && (
-        <div style={styles.modalBackdrop}>
-          <div style={styles.modalCard}>
-            <div style={styles.cardHeaderRow}>
-              <div>
-                <div style={styles.kicker}>LIVE NOTIFICATION ALERT</div>
-                <h3 style={styles.cardTitle}>{popupAlert.title}</h3>
-              </div>
-              <button
-                type="button"
-                onClick={() => setPopupAlert(null)}
-                style={styles.secondaryBtn}
-              >
-                Close
-              </button>
-            </div>
-            <p style={styles.mutedText}>{popupAlert.text}</p>
+        <div
+          style={{
+            ...styles.toastPopup,
+            ...(popupAlert.type === 'error' ? styles.toastError : styles.toastSuccess),
+          }}
+        >
+          <div style={styles.toastHeader}>
+            <strong style={{ fontSize: '14px' }}>{popupAlert.title}</strong>
             <div style={styles.orderActions}>
               <button
                 type="button"
@@ -2630,19 +2723,20 @@ export default function App() {
                   setPopupAlert(null);
                   setActiveTab('active_trades');
                 }}
-                style={styles.primaryBtnCompact}
+                style={styles.takeBtn}
               >
-                Go to Active Trades
+                Open Trades
               </button>
               <button
                 type="button"
                 onClick={() => setPopupAlert(null)}
-                style={styles.secondaryBtn}
+                style={styles.toastCloseBtn}
               >
-                Dismiss
+                ✕
               </button>
             </div>
           </div>
+          <div style={{ fontSize: '13px', lineHeight: 1.4 }}>{popupAlert.text}</div>
         </div>
       )}
 
@@ -3399,8 +3493,8 @@ export default function App() {
               <div style={styles.kicker}>TRADE ACTIVITY & 2-HOUR SETTLEMENT</div>
               <h2 style={styles.sectionTitle}>Active trades</h2>
               <p style={styles.mutedText}>
-                Seller submits Hash + Screenshot and clicks Transferred. Max {MAX_CANCELS_PER_24H}{' '}
-                cancellations per 24h (3rd cancellation triggers a 24h account suspension).
+                Cancel is available only before transfer. Once seller submits Hash + Screenshot and
+                marks Transferred, cancel is locked and buyer has 2h to confirm or auto-complete.
               </p>
             </div>
 
@@ -3447,6 +3541,9 @@ export default function App() {
                     Boolean(tr.seller_sent) ||
                     stUpper === 'TRANSFERRED' ||
                     stUpper === 'SENT_AWAITING_BUYER';
+
+                  const canCancelBeforeTransfer =
+                    !isCompleted && !isDisputed && !isCancelled && !isAlreadyTransferred;
 
                   const displayStatusLabel =
                     isCompleted || isDisputed || isCancelled
@@ -3573,14 +3670,16 @@ export default function App() {
                                 : 'Transferred (Submit Hash & Screenshot)'}
                             </button>
 
-                            <button
-                              type="button"
-                              disabled={submittingTradeAction === tr.id}
-                              onClick={() => handleCancelTradeWithLimit(tr)}
-                              style={styles.rejectBtn}
-                            >
-                              Cancel Trade
-                            </button>
+                            {canCancelBeforeTransfer && (
+                              <button
+                                type="button"
+                                disabled={submittingTradeAction === tr.id}
+                                onClick={() => handleCancelTradeWithLimit(tr)}
+                                style={styles.rejectBtn}
+                              >
+                                Cancel Trade
+                              </button>
+                            )}
                           </div>
                         </div>
                       )}
@@ -3588,16 +3687,9 @@ export default function App() {
                       {!isCompleted && !isDisputed && !isCancelled && isSeller && isAlreadyTransferred && (
                         <div style={styles.orderActions}>
                           <span style={styles.mutedText}>
-                            Proof submitted. Waiting for buyer confirmation or 2-hour auto-confirm.
+                            Proof submitted & transfer marked. Cancel is locked; waiting for buyer
+                            confirmation or 2-hour auto-confirm.
                           </span>
-                          <button
-                            type="button"
-                            disabled={submittingTradeAction === tr.id}
-                            onClick={() => handleCancelTradeWithLimit(tr)}
-                            style={styles.rejectBtn}
-                          >
-                            Cancel Trade
-                          </button>
                         </div>
                       )}
 
@@ -3620,13 +3712,40 @@ export default function App() {
                             </span>
                           )}
 
+                          {canCancelBeforeTransfer && (
+                            <button
+                              type="button"
+                              disabled={submittingTradeAction === tr.id}
+                              onClick={() => handleCancelTradeWithLimit(tr)}
+                              style={styles.rejectBtn}
+                            >
+                              Cancel Trade
+                            </button>
+                          )}
+                        </div>
+                      )}
+
+                      {!isCompleted && !isDisputed && !isCancelled && (
+                        <div style={styles.formStack}>
+                          <input
+                            type="text"
+                            placeholder="Transfer/hash issue reason (only if raising dispute)"
+                            value={disputeReasonInputs[tr.id] ?? ''}
+                            onChange={(e) =>
+                              setDisputeReasonInputs((prev) => ({
+                                ...prev,
+                                [tr.id]: e.target.value,
+                              }))
+                            }
+                            style={styles.input}
+                          />
                           <button
                             type="button"
                             disabled={submittingTradeAction === tr.id}
-                            onClick={() => handleCancelTradeWithLimit(tr)}
-                            style={styles.rejectBtn}
+                            onClick={() => handleRaiseDispute(tr)}
+                            style={styles.secondaryBtn}
                           >
-                            Cancel Trade
+                            Raise Dispute (Transfer Issue)
                           </button>
                         </div>
                       )}
@@ -4598,6 +4717,47 @@ const styles = {
     display: 'flex',
     flexDirection: 'column',
     gap: '14px',
+  },
+  toastPopup: {
+    position: 'fixed',
+    top: '14px',
+    left: '50%',
+    transform: 'translateX(-50%)',
+    width: 'calc(100% - 28px)',
+    maxWidth: '540px',
+    padding: '12px 14px',
+    borderRadius: '12px',
+    zIndex: 9999,
+    boxShadow: '0 10px 28px rgba(0, 0, 0, 0.55)',
+    display: 'flex',
+    flexDirection: 'column',
+    gap: '6px',
+  },
+  toastSuccess: {
+    backgroundColor: '#0d2b25',
+    border: '1px solid #34d399',
+    color: '#d1fae5',
+  },
+  toastError: {
+    backgroundColor: '#2c1116',
+    border: '1px solid #fb7185',
+    color: '#ffe4e6',
+  },
+  toastHeader: {
+    display: 'flex',
+    alignItems: 'center',
+    justifyContent: 'space-between',
+    gap: '10px',
+  },
+  toastCloseBtn: {
+    padding: '4px 8px',
+    borderRadius: '6px',
+    border: '1px solid rgba(255,255,255,0.2)',
+    backgroundColor: 'rgba(0,0,0,0.25)',
+    color: '#fff',
+    fontSize: '12px',
+    fontWeight: 700,
+    cursor: 'pointer',
   },
   avatarImg: {
     width: '40px',
