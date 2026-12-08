@@ -867,6 +867,25 @@ export default function App() {
     }
 
     const maxQty = getOrderQty(ord);
+    const priceVal = getOrderPrice(ord);
+    const ordSide = String(ord.type || ord.side || 'buy').toLowerCase();
+    const minNeededUsdt =
+      ordSide === 'buy'
+        ? Number((maxQty * priceVal + sideFee).toFixed(4))
+        : Number(sideFee.toFixed(4));
+
+    if (!isAdmin && availableBalance < minNeededUsdt) {
+      setStatusBanner({
+        type: 'error',
+        text: `Low balance: You need at least ${minNeededUsdt.toFixed(
+          2
+        )} USDT available balance to take this sell side (Current balance: ${availableBalance.toFixed(
+          2
+        )} USDT). Please deposit USDT first.`,
+      });
+      return;
+    }
+
     setSelectedOrderToTake(ord);
     setTakeQuantity(maxQty > 0 ? String(maxQty) : '');
     setStatusBanner(null);
@@ -899,6 +918,27 @@ export default function App() {
       return;
     }
 
+    const orderSideVal = String(
+      selectedOrderToTake.type || selectedOrderToTake.side || 'buy'
+    ).toLowerCase();
+    const takenUsdt = Number((requestedQty * priceVal).toFixed(4));
+    const requiredUsdt =
+      orderSideVal === 'buy'
+        ? Number((takenUsdt + sideFee).toFixed(4))
+        : Number(sideFee.toFixed(4));
+
+    if (!isAdmin && availableBalance < requiredUsdt) {
+      setStatusBanner({
+        type: 'error',
+        text: `Low balance: Required ${requiredUsdt.toFixed(
+          2
+        )} USDT, but your available balance is ${availableBalance.toFixed(
+          2
+        )} USDT. Please deposit USDT before taking a sell order.`,
+      });
+      return;
+    }
+
     setTakingOrder(true);
     setStatusBanner(null);
 
@@ -908,10 +948,6 @@ export default function App() {
       const nextStatus = isFullFill ? 'FILLED' : 'OPEN';
       const nextQty = isFullFill ? 0 : remainingQty;
       const nextTotalUsdt = Number((nextQty * priceVal).toFixed(4));
-      const takenUsdt = Number((requestedQty * priceVal).toFixed(4));
-      const orderSideVal = String(
-        selectedOrderToTake.type || selectedOrderToTake.side || 'buy'
-      ).toLowerCase();
 
       const nextBuyerId =
         orderSideVal === 'buy'
