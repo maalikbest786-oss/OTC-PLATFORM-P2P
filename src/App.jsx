@@ -287,7 +287,7 @@ async function adjustUserBalance(userId, email, rawName, deltaAmt) {
 }
 
 export default function App() {
-  const [activeTab, setActiveTab] = useState('order_book'); // 'order_book' | 'active_trades' | 'deposits' | 'profile' | 'admin'
+  const [activeTab, setActiveTab] = useState('order_book');
   const [pairs, setPairs] = useState(() => {
     try {
       const saved = localStorage.getItem('px_pairs_v1');
@@ -298,7 +298,7 @@ export default function App() {
     }
   });
   const [selectedPair, setSelectedPair] = useState(() => pairs[0] || INITIAL_PAIRS[0]);
-  const [orderSide, setOrderSide] = useState('buy'); // 'buy' | 'sell'
+  const [orderSide, setOrderSide] = useState('buy');
   const [session, setSession] = useState(null);
   const [nowMs, setNowMs] = useState(() => Date.now());
 
@@ -348,7 +348,6 @@ export default function App() {
   const [confirmPassword, setConfirmPassword] = useState('');
   const [savingPassword, setSavingPassword] = useState(false);
 
-  // Profile & suspension state
   const [profileRecord, setProfileRecord] = useState(null);
   const [profileNameInput, setProfileNameInput] = useState('');
   const [profileBep20Input, setProfileBep20Input] = useState('');
@@ -356,13 +355,11 @@ export default function App() {
   const [avatarFile, setAvatarFile] = useState(null);
   const [savingProfile, setSavingProfile] = useState(false);
 
-  // Withdrawal state
   const [withdrawAmount, setWithdrawAmount] = useState('');
   const [withdrawPassword, setWithdrawPassword] = useState('');
   const [submittingWithdraw, setSubmittingWithdraw] = useState(false);
   const [withdrawalsAdmin, setWithdrawalsAdmin] = useState([]);
 
-  // Balance & database state
   const [availableBalance, setAvailableBalance] = useState(0);
   const [orders, setOrders] = useState([]);
   const [allPairsOrdersCount, setAllPairsOrdersCount] = useState({});
@@ -375,7 +372,6 @@ export default function App() {
   const [loadingData, setLoadingData] = useState(true);
   const [statusBanner, setStatusBanner] = useState(null);
 
-  // KYC popup & form state
   const [kycRecord, setKycRecord] = useState(null);
   const [showKycPopup, setShowKycPopup] = useState(false);
   const [kycFullName, setKycFullName] = useState('');
@@ -385,30 +381,25 @@ export default function App() {
   const [selfieFile, setSelfieFile] = useState(null);
   const [submittingKyc, setSubmittingKyc] = useState(false);
 
-  // Order form state
   const [pricePerCoin, setPricePerCoin] = useState('');
   const [coinQuantity, setCoinQuantity] = useState('');
   const [receivingWallet, setReceivingWallet] = useState('');
   const [submittingOrder, setSubmittingOrder] = useState(false);
 
-  // Take / Partial Fill order state
   const [selectedOrderToTake, setSelectedOrderToTake] = useState(null);
   const [takeQuantity, setTakeQuantity] = useState('');
   const [takingOrder, setTakingOrder] = useState(false);
 
-  // Active trade proof & cancel per-trade state
   const [tradeHashInputs, setTradeHashInputs] = useState({});
   const [tradeProofFiles, setTradeProofFiles] = useState({});
   const [submittingTradeAction, setSubmittingTradeAction] = useState(null);
   const [autoCompletingIds, setAutoCompletingIds] = useState({});
 
-  // Deposit form state
   const [depositAmount, setDepositAmount] = useState('');
   const [txReference, setTxReference] = useState('');
   const [receiptFile, setReceiptFile] = useState(null);
   const [submittingDeposit, setSubmittingDeposit] = useState(false);
 
-  // Admin balance edit state
   const [balanceInputs, setBalanceInputs] = useState({});
   const [updatingAdmin, setUpdatingAdmin] = useState(false);
 
@@ -1159,7 +1150,6 @@ export default function App() {
     }
   }
 
-  // Trigger trg_withdrawal_approved handles balance deduction on status -> APPROVED
   async function handleAdminApproveWithdrawal(wd) {
     if (!isAdmin) return;
     const st = String(wd.status || 'PENDING').toUpperCase();
@@ -1839,7 +1829,7 @@ export default function App() {
         fee_mode: feeMode,
         seller_sent: false,
         buyer_confirmed: false,
-        status: 'AWAITING_PAYMENT',
+        status: 'AWAITING_TRANSFER_FROM_SELLER',
         created_at: nowIso,
         updated_at: nowIso,
       });
@@ -1849,7 +1839,7 @@ export default function App() {
       setActiveTab('active_trades');
       setStatusBanner({
         type: 'success',
-        text: `Trade created (Escrow hold active & 2-hour window started) for ${requestedQty} ${
+        text: `Trade created — Awaiting transfer from seller for ${requestedQty} ${
           (selectedOrderToTake.pair || selectedPair).split('/')[0]
         }.`,
       });
@@ -1893,14 +1883,14 @@ export default function App() {
         proof_url: uploadedUrl,
         seller_sent: true,
         seller_sent_at: sentAtIso,
-        status: 'SENT_AWAITING_BUYER',
+        status: 'TRANSFERRED',
         updated_at: sentAtIso,
       });
 
       setTradeProofFiles((prev) => ({ ...prev, [tr.id]: null }));
       setStatusBanner({
         type: 'success',
-        text: 'Marked as Transferred. Buyer now has 2 hours to confirm (otherwise auto-confirms).',
+        text: 'Marked as TRANSFERRED. Buyer can now confirm & complete trade.',
       });
       await loadExchangeData();
     } catch (err) {
@@ -2060,7 +2050,6 @@ export default function App() {
     }
   }
 
-  // Trigger trg_deposit_approved handles balance credit on status -> APPROVED
   async function handleAdminDepositAction(dep, nextStatus) {
     if (!isAdmin) return;
     const normalizedNext = String(nextStatus || '').toUpperCase();
@@ -2929,7 +2918,7 @@ export default function App() {
                 {matchedTradeItems.map((tr) => {
                   const isBuyer = Boolean(tr.buyer_id && tr.buyer_id === session.user.id);
                   const isSeller = Boolean(tr.seller_id && tr.seller_id === session.user.id);
-                  const stUpper = String(tr.status || 'AWAITING_PAYMENT').toUpperCase();
+                  const stUpper = String(tr.status || 'AWAITING_TRANSFER_FROM_SELLER').toUpperCase();
                   const isDisputed = stUpper === 'DISPUTED';
                   const isCancelled = stUpper === 'CANCELLED';
                   const isCompleted =
@@ -2937,7 +2926,16 @@ export default function App() {
                     stUpper === 'AUTO_COMPLETED' ||
                     Boolean(tr.buyer_confirmed);
                   const isAlreadyTransferred =
-                    Boolean(tr.seller_sent) || stUpper === 'SENT_AWAITING_BUYER';
+                    Boolean(tr.seller_sent) ||
+                    stUpper === 'TRANSFERRED' ||
+                    stUpper === 'SENT_AWAITING_BUYER';
+
+                  const displayStatusLabel =
+                    isCompleted || isDisputed || isCancelled
+                      ? stUpper
+                      : isAlreadyTransferred
+                      ? 'TRANSFERRED'
+                      : 'AWAITING TRANSFER FROM SELLER';
 
                   const deadlineMs = getTradeDeadlineMs(tr);
                   const remainingMs = Math.max(0, deadlineMs - nowMs);
@@ -2961,7 +2959,7 @@ export default function App() {
                             ...(isDisputed || isCancelled ? styles.disputeBadge : {}),
                           }}
                         >
-                          {stUpper}
+                          {displayStatusLabel}
                         </span>
                       </div>
 
@@ -3087,16 +3085,22 @@ export default function App() {
 
                       {!isCompleted && !isDisputed && !isCancelled && !isSeller && isBuyer && (
                         <div style={styles.orderActions}>
-                          <button
-                            type="button"
-                            disabled={submittingTradeAction === tr.id}
-                            onClick={() => handleBuyerConfirmTrade(tr)}
-                            style={styles.approveBtn}
-                          >
-                            {submittingTradeAction === tr.id
-                              ? 'Confirming...'
-                              : 'Confirm & Complete Trade'}
-                          </button>
+                          {isAlreadyTransferred ? (
+                            <button
+                              type="button"
+                              disabled={submittingTradeAction === tr.id}
+                              onClick={() => handleBuyerConfirmTrade(tr)}
+                              style={styles.approveBtn}
+                            >
+                              {submittingTradeAction === tr.id
+                                ? 'Confirming...'
+                                : 'Confirm & Complete Trade'}
+                            </button>
+                          ) : (
+                            <span style={styles.mutedText}>
+                              Awaiting transfer from seller. Confirm button will appear after seller marks Transferred.
+                            </span>
+                          )}
 
                           <button
                             type="button"
