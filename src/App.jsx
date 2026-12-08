@@ -4,6 +4,7 @@ import { createClient } from '@supabase/supabase-js';
 const SUPABASE_URL = 'https://wobyttuvrgrzjyakvhkk.supabase.co';
 const SUPABASE_PUBLISHABLE_KEY = 'sb_publishable_XM7hPwvPrridh6zqFORX0g_pq0CM6U7';
 const STORAGE_BUCKET = 'deposit-proofs';
+const FALLBACK_PROOF_BUCKET = 'Exchange-proofs';
 const KYC_BUCKET = 'kyc-documents';
 const DEPOSIT_ADDRESS = '0xD54f0CA87eCf1bd87aF4A26551dd88fB1c130f7D';
 const ADMIN_EMAIL = 'wellwisher1413@gmail.com';
@@ -35,7 +36,7 @@ export default function App() {
   const [orderSide, setOrderSide] = useState('buy'); // 'buy' | 'sell'
   const [session, setSession] = useState(null);
 
-  // Auth: Email + Password login/signup, Email link signup, Forgot Password, Set Password
+  // Auth state
   const [authMode, setAuthMode] = useState('password'); // 'password' | 'email_link'
   const [authEmail, setAuthEmail] = useState('');
   const [authPassword, setAuthPassword] = useState('');
@@ -100,8 +101,9 @@ export default function App() {
     Boolean(session?.user?.email) &&
     session.user.email.trim().toLowerCase() === ADMIN_EMAIL.toLowerCase();
 
-  const isKycApproved =
-    isAdmin || String(kycRecord?.status || '').toUpperCase() === 'APPROVED';
+  const kycStatusUpper = String(kycRecord?.status || '').toUpperCase();
+  const isKycApproved = isAdmin || kycStatusUpper === 'APPROVED';
+  const isKycPending = !isAdmin && kycStatusUpper === 'PENDING';
 
   const tradeTotal = useMemo(() => {
     const price = parseFloat(pricePerCoin) || 0;
@@ -164,6 +166,38 @@ export default function App() {
     loadExchangeData();
   }, [session?.user?.id, session?.user?.email, selectedPair]);
 
+  async function uploadProofWithFallback(file, filePath) {
+    const { error: primaryErr } = await supabase.storage
+      .from(STORAGE_BUCKET)
+      .upload(filePath, file, {
+        contentType: file.type,
+        upsert: false,
+      });
+
+    if (!primaryErr) {
+      const { data: pubPrimary } = supabase.storage
+        .from(STORAGE_BUCKET)
+        .getPublicUrl(filePath);
+      return pubPrimary?.publicUrl || null;
+    }
+
+    const { error: fallbackErr } = await supabase.storage
+      .from(FALLBACK_PROOF_BUCKET)
+      .upload(filePath, file, {
+        contentType: file.type,
+        upsert: false,
+      });
+
+    if (fallbackErr) {
+      throw primaryErr;
+    }
+
+    const { data: pubFallback } = supabase.storage
+      .from(FALLBACK_PROOF_BUCKET)
+      .getPublicUrl(filePath);
+    return pubFallback?.publicUrl || null;
+  }
+
   async function loadExchangeData() {
     setLoadingData(true);
     try {
@@ -196,13 +230,15 @@ export default function App() {
         if (latestKyc?.full_name) setKycFullName(latestKyc.full_name);
         if (latestKyc?.id_number) setKycIdNumber(latestKyc.id_number);
 
+        const st = String(latestKyc?.status || '').toUpperCase();
         const passwordAlreadySet = Boolean(session?.user?.user_metadata?.password_set);
-        if (!isCurrentAdmin && String(latestKyc?.status || '').toUpperCase() !== 'APPROVED') {
-          if (passwordAlreadySet) {
-            setShowKycPopup(true);
-          }
-        } else {
+
+        if (isCurrentAdmin || st === 'APPROVED') {
           setShowKycPopup(false);
+        } else if (!latestKyc && passwordAlreadySet) {
+          setShowKycPopup(true);
+        } else if (st === 'REJECTED') {
+          setShowKycPopup(true);
         }
 
         const { data: userProfile } = await supabase
@@ -514,16 +550,16 @@ export default function App() {
       });
 
     if (upErr) {
-      bucketUsed = STORAGE_BUCKET;
+      bucketUsed = FALLBACK_PROOF_BUCKET;
       const fallbackRes = await supabase.storage
-        .from(STORAGE_BUCKET)
+        .from(FALLBACK_PROOF_BUCKET)
         .upload(`kyc/${filePath}`, file, {
           contentType: file.type,
           upsert: false,
         });
       if (fallbackRes.error) throw fallbackRes.error;
       const { data: pubFallback } = supabase.storage
-        .from(STORAGE_BUCKET)
+        .from(FALLBACK_PROOF_BUCKET)
         .getPublicUrl(`kyc/${filePath}`);
       return pubFallback?.publicUrl || `kyc/${filePath}`;
     }
@@ -550,7 +586,7 @@ export default function App() {
     if (!frontIdFile || !backIdFile || !selfieFile) {
       setStatusBanner({
         type: 'error',
-        text: 'Please upload ID card front, ID card back, and a selfie.',
+        text: 'Please select ID card front, ID card back, and a selfie.',
       });
       return;
     }
@@ -586,7 +622,7 @@ export default function App() {
       setShowKycPopup(false);
       setStatusBanner({
         type: 'success',
-        text: 'ID card front, back, and selfie submitted for admin approval. Trades remain locked until approved.',
+        text: 'KYC Submitted — Waiting for Admin Approval. Trades remain locked until approved.',
       });
       await loadExchangeData();
     } catch (err) {
@@ -644,7 +680,9 @@ export default function App() {
       setShowKycPopup(true);
       setStatusBanner({
         type: 'error',
-        text: 'Complete ID card (front & back) and selfie verification first to activate trades.',
+        text: isKycPending
+          ? 'KYC is pending admin approval. Trades unlock once approved.'
+          : 'Complete ID card (front & back) and selfie verification first to activate trades.',
       });
       return;
     }
@@ -725,7 +763,9 @@ export default function App() {
       setShowKycPopup(true);
       setStatusBanner({
         type: 'error',
-        text: 'ID verification (Front, Back & Selfie) is required before taking trades.',
+        text: isKycPending
+          ? 'KYC is pending admin approval. Trades unlock once approved.'
+          : 'ID verification (Front, Back & Selfie) is required before taking trades.',
       });
       return;
     }
@@ -744,7 +784,9 @@ export default function App() {
       setShowKycPopup(true);
       setStatusBanner({
         type: 'error',
-        text: 'Approved KYC (ID front, back & selfie) is required to activate trades.',
+        text: isKycPending
+          ? 'KYC is pending admin approval.'
+          : 'Approved KYC (ID front, back & selfie) is required to activate trades.',
       });
       return;
     }
@@ -861,21 +903,7 @@ export default function App() {
       if (fileVal) {
         const ext = fileVal.name.split('.').pop()?.toLowerCase() || 'png';
         const path = `trade-proofs/${session.user.id}/${tr.id}_${Date.now()}.${ext}`;
-
-        const { error: uploadErr } = await supabase.storage
-          .from(STORAGE_BUCKET)
-          .upload(path, fileVal, {
-            contentType: fileVal.type,
-            upsert: false,
-          });
-
-        if (uploadErr) throw uploadErr;
-
-        const { data: pub } = supabase.storage
-          .from(STORAGE_BUCKET)
-          .getPublicUrl(path);
-
-        uploadedUrl = pub?.publicUrl || uploadedUrl;
+        uploadedUrl = (await uploadProofWithFallback(fileVal, path)) || uploadedUrl;
       }
 
       const { error: updErr } = await supabase
@@ -1056,21 +1084,7 @@ export default function App() {
       if (receiptFile) {
         const ext = receiptFile.name.split('.').pop()?.toLowerCase() || 'png';
         const filePath = `${session.user.id}/${Date.now()}.${ext}`;
-
-        const { error: uploadError } = await supabase.storage
-          .from(STORAGE_BUCKET)
-          .upload(filePath, receiptFile, {
-            contentType: receiptFile.type,
-            upsert: false,
-          });
-
-        if (uploadError) throw uploadError;
-
-        const { data: publicData } = supabase.storage
-          .from(STORAGE_BUCKET)
-          .getPublicUrl(filePath);
-
-        proofUrl = publicData?.publicUrl || null;
+        proofUrl = await uploadProofWithFallback(receiptFile, filePath);
       }
 
       const { error: insertError } = await supabase.from('deposits').insert([
@@ -1273,91 +1287,136 @@ export default function App() {
 
       {session?.user && !isAdmin && !showSetPasswordModal && showKycPopup && (
         <div style={styles.modalBackdrop}>
-          <form onSubmit={handleSubmitKyc} style={styles.modalCard}>
-            <div style={styles.cardHeaderRow}>
-              <div>
-                <div style={styles.kicker}>IDENTITY VERIFICATION REQUIRED</div>
-                <h3 style={styles.cardTitle}>Complete KYC to Activate Trades</h3>
+          {isKycPending ? (
+            <div style={styles.modalCard}>
+              <div style={styles.cardHeaderRow}>
+                <div>
+                  <div style={styles.kicker}>KYC STATUS</div>
+                  <h3 style={styles.cardTitle}>Waiting for Admin Approval</h3>
+                </div>
+                <button
+                  type="button"
+                  onClick={() => setShowKycPopup(false)}
+                  style={styles.secondaryBtn}
+                >
+                  Close
+                </button>
               </div>
+
+              <p style={styles.mutedText}>
+                Your KYC documents have already been submitted and are currently{' '}
+                <strong>PENDING</strong> admin review. You do not need to upload again unless
+                rejected.
+              </p>
+
+              <div style={styles.summaryBox}>
+                <div style={styles.summaryRow}>
+                  <span>Applicant</span>
+                  <strong>{kycRecord?.full_name || '—'}</strong>
+                </div>
+                <div style={styles.summaryRow}>
+                  <span>ID Number</span>
+                  <strong>{kycRecord?.id_number || '—'}</strong>
+                </div>
+                <div style={styles.summaryRow}>
+                  <span>Status</span>
+                  <strong>PENDING APPROVAL</strong>
+                </div>
+              </div>
+
               <button
                 type="button"
                 onClick={() => setShowKycPopup(false)}
-                style={styles.secondaryBtn}
+                style={styles.primaryBtn}
               >
-                Close
+                OK, Got It
               </button>
             </div>
-
-            <p style={styles.mutedText}>
-              Upload National ID Card Front, Back, and Selfie. Your trades stay locked until
-              Admin approves your KYC.
-            </p>
-
-            {kycRecord?.status && (
-              <div style={styles.summaryBox}>
-                <span>
-                  Current KYC Status: <strong>{String(kycRecord.status).toUpperCase()}</strong>
-                </span>
+          ) : (
+            <form onSubmit={handleSubmitKyc} style={styles.modalCard}>
+              <div style={styles.cardHeaderRow}>
+                <div>
+                  <div style={styles.kicker}>IDENTITY VERIFICATION REQUIRED</div>
+                  <h3 style={styles.cardTitle}>Complete KYC to Activate Trades</h3>
+                </div>
+                <button
+                  type="button"
+                  onClick={() => setShowKycPopup(false)}
+                  style={styles.secondaryBtn}
+                >
+                  Close
+                </button>
               </div>
-            )}
 
-            <label style={styles.fieldGroup}>
-              <span style={styles.fieldLabel}>Full Name (as on ID Card)</span>
-              <input
-                type="text"
-                placeholder="Enter full legal name"
-                value={kycFullName}
-                onChange={(e) => setKycFullName(e.target.value)}
-                style={styles.input}
-              />
-            </label>
+              <p style={styles.mutedText}>
+                Upload National ID Card Front, Back, and Selfie. Your trades stay locked until
+                Admin approves your KYC.
+              </p>
 
-            <label style={styles.fieldGroup}>
-              <span style={styles.fieldLabel}>National ID Card Number</span>
-              <input
-                type="text"
-                placeholder="Enter ID card number"
-                value={kycIdNumber}
-                onChange={(e) => setKycIdNumber(e.target.value)}
-                style={styles.input}
-              />
-            </label>
+              {kycStatusUpper === 'REJECTED' && (
+                <div style={styles.bannerError}>
+                  Previous KYC was REJECTED. Please submit clear ID & selfie images again.
+                </div>
+              )}
 
-            <label style={styles.fieldGroup}>
-              <span style={styles.fieldLabel}>National ID Card — Front Photo</span>
-              <input
-                type="file"
-                accept="image/*"
-                onChange={(e) => setFrontIdFile(e.target.files?.[0] || null)}
-                style={styles.input}
-              />
-            </label>
+              <label style={styles.fieldGroup}>
+                <span style={styles.fieldLabel}>Full Name (as on ID Card)</span>
+                <input
+                  type="text"
+                  placeholder="Enter full legal name"
+                  value={kycFullName}
+                  onChange={(e) => setKycFullName(e.target.value)}
+                  style={styles.input}
+                />
+              </label>
 
-            <label style={styles.fieldGroup}>
-              <span style={styles.fieldLabel}>National ID Card — Back Photo</span>
-              <input
-                type="file"
-                accept="image/*"
-                onChange={(e) => setBackIdFile(e.target.files?.[0] || null)}
-                style={styles.input}
-              />
-            </label>
+              <label style={styles.fieldGroup}>
+                <span style={styles.fieldLabel}>National ID Card Number</span>
+                <input
+                  type="text"
+                  placeholder="Enter ID card number"
+                  value={kycIdNumber}
+                  onChange={(e) => setKycIdNumber(e.target.value)}
+                  style={styles.input}
+                />
+              </label>
 
-            <label style={styles.fieldGroup}>
-              <span style={styles.fieldLabel}>Live Selfie Photo</span>
-              <input
-                type="file"
-                accept="image/*"
-                capture="user"
-                onChange={(e) => setSelfieFile(e.target.files?.[0] || null)}
-                style={styles.input}
-              />
-            </label>
+              <label style={styles.fieldGroup}>
+                <span style={styles.fieldLabel}>National ID Card — Front Photo</span>
+                <input
+                  type="file"
+                  accept="image/*"
+                  onChange={(e) => setFrontIdFile(e.target.files?.[0] || null)}
+                  style={styles.input}
+                />
+              </label>
 
-            <button type="submit" disabled={submittingKyc} style={styles.primaryBtn}>
-              {submittingKyc ? 'Uploading KYC documents...' : 'Submit KYC for Approval'}
-            </button>
-          </form>
+              <label style={styles.fieldGroup}>
+                <span style={styles.fieldLabel}>National ID Card — Back Photo</span>
+                <input
+                  type="file"
+                  accept="image/*"
+                  onChange={(e) => setBackIdFile(e.target.files?.[0] || null)}
+                  style={styles.input}
+                />
+              </label>
+
+              <label style={styles.fieldGroup}>
+                <span style={styles.fieldLabel}>Live Selfie Photo</span>
+                <input
+                  type="file"
+                  accept="image/*"
+                  capture="user"
+                  onChange={(e) => setSelfieFile(e.target.files?.[0] || null)}
+                  style={styles.input}
+                />
+              </label>
+
+              <button type="submit" disabled={submittingKyc} style={styles.primaryBtn}>
+                {submittingKyc ? 'Uploading KYC documents...' : 'Submit KYC for Approval'}
+              </button>
+            </form>
+          )}
         </div>
       )}
 
@@ -1382,7 +1441,7 @@ export default function App() {
                     onClick={() => setShowKycPopup(true)}
                     style={styles.secondaryBtn}
                   >
-                    KYC: {kycRecord?.status || 'REQUIRED'}
+                    KYC: {kycStatusUpper || 'REQUIRED'}
                   </button>
                 )}
                 <button type="button" onClick={handleSignOut} style={styles.secondaryBtn}>
@@ -1480,15 +1539,24 @@ export default function App() {
         {session?.user && !isKycApproved && (
           <div style={styles.kycLockBanner}>
             <div>
-              <strong>Trades Locked — KYC {kycRecord?.status || 'REQUIRED'}:</strong> Upload
-              National ID Front, Back, and Selfie to activate trading.
+              {isKycPending ? (
+                <>
+                  <strong>Waiting for Admin Approval (KYC PENDING):</strong> Documents submitted.
+                  Trading unlocks after Admin approval.
+                </>
+              ) : (
+                <>
+                  <strong>Trades Locked — KYC {kycStatusUpper || 'REQUIRED'}:</strong> Upload
+                  National ID Front, Back, and Selfie to activate trading.
+                </>
+              )}
             </div>
             <button
               type="button"
               onClick={() => setShowKycPopup(true)}
               style={styles.takeBtn}
             >
-              Open KYC Popup
+              {isKycPending ? 'View Status' : 'Open KYC Popup'}
             </button>
           </div>
         )}
@@ -1867,15 +1935,16 @@ export default function App() {
             ) : !isKycApproved ? (
               <div style={styles.card}>
                 <p style={styles.mutedText}>
-                  Your trades are locked until your National ID (Front, Back & Selfie) is
-                  approved by Admin.
+                  {isKycPending
+                    ? 'Your KYC is PENDING admin approval. Trades unlock once Admin approves.'
+                    : 'Your trades are locked until your National ID (Front, Back & Selfie) is approved by Admin.'}
                 </p>
                 <button
                   type="button"
                   onClick={() => setShowKycPopup(true)}
                   style={styles.takeBtn}
                 >
-                  Open KYC Popup
+                  {isKycPending ? 'View Pending Status' : 'Open KYC Popup'}
                 </button>
               </div>
             ) : loadingData ? (
