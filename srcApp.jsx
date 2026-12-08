@@ -1,0 +1,650 @@
+12.08 8:43 pm
+src/App.jsx
+import React, { useEffect, useMemo, useState } from 'react';
+import { createClient } from '@supabase/supabase-js';
+const SUPABASE_URL = 'https://wobyttuvrgrzjyakvhkk.supabase.co';
+const SUPABASE_PUBLISHABLE_KEY = 'sb_publishable_XM7hPwvPrridh6zqFORX0g_pq0CM6U7';
+const STORAGE_BUCKET = 'deposit-proofs';
+const DEPOSIT_ADDRESS = '0xD54f0CA87eCf1bd87aF4A26551dd88fB1c130f7D';
+const supabase = createClient(SUPABASE_URL, SUPABASE_PUBLISHABLE_KEY);
+const INITIAL_PAIRS = ['SIDRA/USDT', 'USDT/PKR'];
+const FEE_RATE_SPLIT = 0.5;
+const DEFAULT_FEE_USDT = 1.0;
+export default function App() {
+  const [activeTab, setActiveTab] = useState('order_book'); // 'order_book' | 'active_trades' | 'deposits'
+  const [selectedPair, setSelectedPair] = useState(INITIAL_PAIRS[0]);
+  const [session, setSession] = useState(null);
+  const [authEmail, setAuthEmail] = useState('');
+  const [authMessage, setAuthMessage] = useState('');
+  // Balance & database state
+  const [availableBalance, setAvailableBalance] = useState(0);
+  const [orders, setOrders] = useState([]);
+  const [trades, setTrades] = useState([]);
+  const [loadingData, setLoadingData] = useState(true);
+  const [statusBanner, setStatusBanner] = useState(null);
+  // Order form state
+  const [pricePerCoin, setPricePerCoin] = useState('');
+  const [coinQuantity, setCoinQuantity] = useState('');
+  const [receivingWallet, setReceivingWallet] = useState('');
+  const [submittingOrder, setSubmittingOrder] = useState(false);
+  // Deposit form state
+  const [depositAmount, setDepositAmount] = useState('');
+  const [txReference, setTxReference] = useState('');
+  const [receiptFile, setReceiptFile] = useState(null);
+  const [submittingDeposit, setSubmittingDeposit] = useState(false);
+  const tradeTotal = useMemo(() => {
+    const price = parseFloat(pricePerCoin) || 0;
+    const qty = parseFloat(coinQuantity) || 0;
+    return price * qty;
+  }, [pricePerCoin, coinQuantity]);
+  const buyerFee = useMemo(() => {
+    return DEFAULT_FEE_USDT * FEE_RATE_SPLIT;
+  }, []);
+  useEffect(() => {
+    let mounted = true;
+    supabase.auth.getSession().then(({ data }) => {
+      if (mounted) {
+        setSession(data.session ?? null);
+      }
+    });
+    const { data: authListener } = supabase.auth.onAuthStateChange((_event, nextSession) => {
+      if (mounted) {
+        setSession(nextSession ?? null);
+      }
+    });
+    return () => {
+      mounted = false;
+      authListener?.subscription?.unsubscribe();
+    };
+  }, []);
+  useEffect(() => {
+    loadExchangeData();
+  }, [session?.user?.id, selectedPair]);
+  async function loadExchangeData() {
+    setLoadingData(true);
+    try {
+      const { data: openOrders, error: ordersError } = await supabase
+        .from('orders')
+        .select('*')
+        .eq('pair', selectedPair)
+        .order('created_at', { ascending: false });
+      if (!ordersError && Array.isArray(openOrders)) {
+        setOrders(openOrders);
+      } else {
+        setOrders([]);
+      }
+      if (session?.user?.id) {
+        const { data: userProfile } = await supabase
+          .from('app_users')
+          .select('*')
+          .eq('id', session.user.id)
+          .maybeSingle();
+        if (userProfile) {
+          const bal =
+            Number(
+              userProfile.available_balance ??
+                userProfile.balance ??
+                userProfile.usdt_balance ??
+                0
+            ) || 0;
+          setAvailableBalance(bal);
+        } else {
+          setAvailableBalance(0);
+        }
+        const { data: userTrades } = await supabase
+          .from('orders')
+          .select('*')
+          .or(`user_id.eq.${session.user.id},buyer_id.eq.${session.user.id}`)
+          .order('created_at', { ascending: false });
+        if (Array.isArray(userTrades)) {
+          setTrades(userTrades);
+        } else {
+          setTrades([]);
+        }
+      } else {
+        setAvailableBalance(0);
+        setTrades([]);
+      }
+    } catch (err) {
+      setStatusBanner({
+        type: 'error',
+        text: err?.message || 'Unable to load data from Supabase.',
+      });
+    } finally {
+      setLoadingData(false);
+    }
+  }
+  async function handleSignIn(e) {
+    e.preventDefault();
+    setAuthMessage('');
+    if (!authEmail.trim()) return;
+    const { error } = await supabase.auth.signInWithOtp({
+      email: authEmail.trim(),
+      options: {
+        emailRedirectTo: window.location.origin,
+      },
+    });
+    if (error) {
+      setAuthMessage(error.message);
+    } else {
+      setAuthMessage('Sign-in link sent. Check your email inbox.');
+    }
+  }
+  async function handleSignOut() {
+    await supabase.auth.signOut();
+    setStatusBanner(null);
+  }
+  async function handlePostOrder(e) {
+    e.preventDefault();
+    if (!session?.user?.id) {
+      setStatusBanner({
+        type: 'error',
+        text: 'Please sign in before posting an order.',
+      });
+      return;
+    }
+    const price = parseFloat(pricePerCoin);
+    const qty = parseFloat(coinQuantity);
+    if (!price || price <= 0 || !qty || qty <= 0 || !receivingWallet.trim()) {
+      setStatusBanner({
+        type: 'error',
+        text: 'Enter a valid price, coin quantity, and receiving wallet address.',
+      });
+      return;
+    }
+    setSubmittingOrder(true);
+    setStatusBanner(null);
+    try {
+      const { error } = await supabase.from('orders').insert([
+        {
+          user_id: session.user.id,
+          pair: selectedPair,
+          price_per_coin: price,
+          coin_quantity: qty,
+          total_usdt: Number((price * qty + buyerFee).toFixed(4)),
+          receiving_wallet: receivingWallet.trim(),
+          status: 'OPEN',
+        },
+      ]);
+      if (error) throw error;
+      setPricePerCoin('');
+      setCoinQuantity('');
+      setReceivingWallet('');
+      setStatusBanner({
+        type: 'success',
+        text: 'Order posted to the order book.',
+      });
+      await loadExchangeData();
+    } catch (err) {
+      setStatusBanner({
+        type: 'error',
+        text: err?.message || 'Failed to post order.',
+      });
+    } finally {
+      setSubmittingOrder(false);
+    }
+  }
+  async function handleCopyAddress(address) {
+    try {
+      await navigator.clipboard.writeText(address);
+      setStatusBanner({
+        type: 'success',
+        text: 'Wallet address copied.',
+      });
+    } catch {
+      setStatusBanner({
+        type: 'error',
+        text: 'Could not copy address automatically.',
+      });
+    }
+  }
+  async function handleSubmitDeposit(e) {
+    e.preventDefault();
+    if (!session?.user?.id) {
+      setStatusBanner({
+        type: 'error',
+        text: 'Please sign in before submitting a deposit.',
+      });
+      return;
+    }
+    const amount = parseFloat(depositAmount);
+    if (!amount || amount <= 0 || !txReference.trim()) {
+      setStatusBanner({
+        type: 'error',
+        text: 'Enter a valid USDT amount and transaction reference.',
+      });
+      return;
+    }
+    setSubmittingDeposit(true);
+    setStatusBanner(null);
+    try {
+      let proofUrl = null;
+      if (receiptFile) {
+        const ext = receiptFile.name.split('.').pop()?.toLowerCase() || 'png';
+        const filePath = `${session.user.id}/${Date.now()}.${ext}`;
+        const { error: uploadError } = await supabase.storage
+          .from(STORAGE_BUCKET)
+          .upload(filePath, receiptFile, {
+            contentType: receiptFile.type,
+            upsert: false,
+          });
+        if (uploadError) throw uploadError;
+        const { data: publicData } = supabase.storage
+          .from(STORAGE_BUCKET)
+          .getPublicUrl(filePath);
+        proofUrl = publicData?.publicUrl || null;
+      }
+      const { error: insertError } = await supabase.from('deposits').insert([
+        {
+          user_id: session.user.id,
+          user_email: session.user.email,
+          amount_usdt: amount,
+          tx_reference: txReference.trim(),
+          wallet_address: DEPOSIT_ADDRESS,
+          proof_url: proofUrl,
+          status: 'PENDING',
+        },
+      ]);
+      if (insertError) throw insertError;
+      setDepositAmount('');
+      setTxReference('');
+      setReceiptFile(null);
+      setStatusBanner({
+        type: 'success',
+        text: 'Deposit submitted for review.',
+      });
+      await loadExchangeData();
+    } catch (err) {
+      setStatusBanner({
+        type: 'error',
+        text: err?.message || 'Failed to submit deposit.',
+      });
+    } finally {
+      setSubmittingDeposit(false);
+    }
+  }
+  return (
+    <div style={styles.page}>
+      <div style={styles.container}>
+        <div style={styles.authBar}>
+          {session?.user ? (
+            <>
+              <span style={styles.authEmail}>Signed in as {session.user.email}</span>
+              <button type="button" onClick={handleSignOut} style={styles.secondaryBtn}>
+                Sign Out
+              </button>
+            </>
+          ) : (
+            <form onSubmit={handleSignIn} style={styles.authForm}>
+              <input
+                type="email"
+                placeholder="Enter your email to sign in"
+                value={authEmail}
+                onChange={(e) => setAuthEmail(e.target.value)}
+                style={styles.inputCompact}
+              />
+              <button type="submit" style={styles.primaryBtnCompact}>
+                Sign In
+              </button>
+              {authMessage && <span style={styles.helperText}>{authMessage}</span>}
+            </form>
+          )}
+        </div>
+        <header style={styles.headerCard}>
+          <div style={styles.brandRow}>
+            <div style={styles.logoBadge}>PX</div>
+            <div>
+              <h1 style={styles.title}>P2P Direct Exchange</h1>
+              <div style={styles.subtitleRow}>
+                <span style={styles.subtitle}>Peer-to-peer trading</span>
+                <span style={styles.statusDot}> Supabase Connected</span>
+              </div>
+            </div>
+          </div>
+          <div style={styles.balanceBox}>
+            <div style={styles.balanceLabel}>AVAILABLE BALANCE</div>
+            <div style={styles.balanceValue}>{availableBalance.toFixed(2)} USDT</div>
+          </div>
+        </header>
+        <nav style={styles.tabs}>
+          <button
+            type="button"
+            onClick={() => setActiveTab('order_book')}
+            style={{
+              ...styles.tabBtn,
+              ...(activeTab === 'order_book' ? styles.tabActive : {}),
+            }}
+          >
+            Order book
+          </button>
+          <button
+            type="button"
+            onClick={() => setActiveTab('active_trades')}
+            style={{
+              ...styles.tabBtn,
+              ...(activeTab === 'active_trades' ? styles.tabActive : {}),
+            }}
+          >
+            Active trades
+          </button>
+          <button
+            type="button"
+            onClick={() => setActiveTab('deposits')}
+            style={{
+              ...styles.tabBtn,
+              ...(activeTab === 'deposits' ? styles.tabActive : {}),
+            }}
+          >
+            Deposits
+          </button>
+        </nav>
+        {statusBanner && (
+          <div
+            style={{
+              ...styles.banner,
+              ...(statusBanner.type === 'error' ? styles.bannerError : styles.bannerSuccess),
+            }}
+          >
+            {statusBanner.text}
+          </div>
+        )}
+        {activeTab === 'order_book' && (
+          <section style={styles.sectionStack}>
+            <div style={styles.card}>
+              <div style={styles.cardHeaderRow}>
+                <div>
+                  <div style={styles.kicker}>MARKETPLACE</div>
+                  <h2 style={styles.sectionTitle}>Find your next trade</h2>
+                  <p style={styles.mutedText}>Browse open orders or post a new listing.</p>
+                </div>
+                <div style={styles.statBox}>
+                  <div style={styles.kicker}>OPEN ORDERS</div>
+                  <div style={styles.statNumber}>{String(orders.length).padStart(2, '0')}</div>
+                </div>
+              </div>
+              <div style={styles.pairRow}>
+                {INITIAL_PAIRS.map((pair) => (
+                  <button
+                    key={pair}
+                    type="button"
+                    onClick={() => setSelectedPair(pair)}
+                    style={{
+                      ...styles.pairChip,
+                      ...(selectedPair === pair ? styles.pairChipActive : {}),
+                    }}
+                  >
+                    {pair}
+                  </button>
+                ))}
+              </div>
+            </div>
+            <form onSubmit={handlePostOrder} style={styles.card}>
+              <div style={styles.kicker}>CREATE LISTING</div>
+              <h3 style={styles.cardTitle}>Place an order</h3>
+              <div style={styles.twoCol}>
+                <label style={styles.fieldGroup}>
+                  <span style={styles.fieldLabel}>Price per coin</span>
+                  <input
+                    type="number"
+                    step="any"
+                    placeholder="0.00"
+                    value={pricePerCoin}
+                    onChange={(e) => setPricePerCoin(e.target.value)}
+                    style={styles.input}
+                  />
+                  <span style={styles.helperText}>USDT</span>
+                </label>
+                <label style={styles.fieldGroup}>
+                  <span style={styles.fieldLabel}>Coin quantity</span>
+                  <input
+                    type="number"
+                    step="any"
+                    placeholder="0.00"
+                    value={coinQuantity}
+                    onChange={(e) => setCoinQuantity(e.target.value)}
+                    style={styles.input}
+                  />
+                </label>
+              </div>
+              <label style={styles.fieldGroup}>
+                <span style={styles.fieldLabel}>Receiving wallet</span>
+                <input
+                  type="text"
+                  placeholder="Enter wallet address"
+                  value={receivingWallet}
+                  onChange={(e) => setReceivingWallet(e.target.value)}
+                  style={styles.input}
+                />
+                <span style={styles.helperText}>
+                  Verify recipient wallet address before posting.
+                </span>
+              </label>
+              <div style={styles.summaryBox}>
+                <div style={styles.summaryRow}>
+                  <span>Trade total</span>
+                  <strong>{tradeTotal.toFixed(2)} USDT</strong>
+                </div>
+                <div style={styles.summaryRow}>
+                  <span>Buyer fee (50% buyer / 50% seller)</span>
+                  <strong>+{buyerFee.toFixed(4)} USDT</strong>
+                </div>
+                <div style={styles.helperText}>
+                  Current fee: {DEFAULT_FEE_USDT.toFixed(4)} USDT · SPLIT_50_50
+                </div>
+              </div>
+              <button type="submit" disabled={submittingOrder} style={styles.primaryBtn}>
+                {submittingOrder ? 'Posting order...' : 'Post buy order →'}
+              </button>
+            </form>
+            <div style={styles.card}>
+              <div style={styles.cardHeaderRow}>
+                <div>
+                  <div style={styles.kicker}>LOADED FROM SUPABASE</div>
+                  <h3 style={styles.cardTitle}>Open orders</h3>
+                </div>
+                <span style={styles.badge}>{orders.length} listed</span>
+              </div>
+              {loadingData ? (
+                <p style={styles.mutedText}>Loading orders...</p>
+              ) : orders.length === 0 ? (
+                <div style={styles.emptyState}>
+                  <div>—</div>
+                  <div style={styles.emptyTitle}>No open orders yet</div>
+                  <div style={styles.mutedText}>
+                    Post an order to see it appear in the order book.
+                  </div>
+                </div>
+              ) : (
+                <div style={styles.listStack}>
+                  {orders.map((ord) => (
+                    <div key={ord.id} style={styles.listItem}>
+                      <div>
+                        <strong>{ord.pair || selectedPair}</strong>
+                        <div style={styles.mutedText}>
+                          Price: {Number(ord.price_per_coin || 0).toFixed(2)} USDT · Qty:{' '}
+                          {Number(ord.coin_quantity || 0)}
+                        </div>
+                      </div>
+                      <span style={styles.statusPill}>{ord.status || 'OPEN'}</span>
+                    </div>
+                  ))}
+                </div>
+              )}
+            </div>
+          </section>
+        )}
+        {activeTab === 'active_trades' && (
+          <section style={styles.sectionStack}>
+            <div style={styles.card}>
+              <div style={styles.kicker}>TRADE ACTIVITY</div>
+              <h2 style={styles.sectionTitle}>Active trades</h2>
+              <p style={styles.mutedText}>
+                Track your orders, wallet addresses, and transaction references.
+              </p>
+            </div>
+            {!session?.user ? (
+              <div style={styles.card}>
+                <p style={styles.mutedText}>Sign in to view your trades.</p>
+              </div>
+            ) : loadingData ? (
+              <div style={styles.card}>
+                <p style={styles.mutedText}>Loading trades...</p>
+              </div>
+            ) : trades.length === 0 ? (
+              <div style={styles.card}>
+                <p style={styles.mutedText}>No trades found for your account yet.</p>
+              </div>
+            ) : (
+              trades.map((tr) => {
+                const walletAddr = tr.receiving_wallet || DEPOSIT_ADDRESS;
+                return (
+                  <div key={tr.id} style={styles.card}>
+                    <div style={styles.cardHeaderRow}>
+                      <div>
+                        <div style={styles.kicker}>ORDER</div>
+                        <h3 style={styles.cardTitle}>{tr.pair || selectedPair}</h3>
+                      </div>
+                      <span style={styles.statusPill}>{tr.status || 'OPEN'}</span>
+                    </div>
+                    <div style={styles.twoCol}>
+                      <div>
+                        <div style={styles.kicker}>TRADE AMOUNT</div>
+                        <strong>{Number(tr.total_usdt || 0).toFixed(2)} USDT</strong>
+                      </div>
+                      <div>
+                        <div style={styles.kicker}>COIN QUANTITY</div>
+                        <strong>{Number(tr.coin_quantity || 0).toFixed(4)}</strong>
+                      </div>
+                    </div>
+                    <div style={styles.fieldGroup}>
+                      <div style={styles.kicker}>BUYER RECEIVING WALLET</div>
+                      <div style={styles.monoBox}>{walletAddr}</div>
+                    </div>
+                    <div style={styles.fieldGroup}>
+                      <div style={styles.kicker}>TRANSACTION REFERENCE</div>
+                      <div style={styles.monoBox}>{tr.tx_reference || '—'}</div>
+                    </div>
+                    <div style={styles.addressCard}>
+                      <div style={styles.kicker}>BEP20 WALLET ADDRESS</div>
+                      <div style={styles.monoText}>{DEPOSIT_ADDRESS}</div>
+                      <button
+                        type="button"
+                        onClick={() => handleCopyAddress(DEPOSIT_ADDRESS)}
+                        style={styles.secondaryBtn}
+                      >
+                        Copy address
+                      </button>
+                    </div>
+                  </div>
+                );
+              })
+            )}
+          </section>
+        )}
+        {activeTab === 'deposits' && (
+          <section style={styles.sectionStack}>
+            <div style={styles.card}>
+              <div style={styles.cardHeaderRow}>
+                <div>
+                  <div style={styles.kicker}>DEPOSITS</div>
+                  <h2 style={styles.sectionTitle}>Submit deposit</h2>
+                  <p style={styles.mutedText}>
+                    Send funds only to the displayed address and submit proof.
+                  </p>
+                </div>
+                <div style={styles.statBox}>
+                  <div style={styles.kicker}>AVAILABLE BALANCE</div>
+                  <div style={styles.balanceValue}>{availableBalance.toFixed(2)}</div>
+                </div>
+              </div>
+            </div>
+            <div style={styles.card}>
+              <div style={styles.kicker}>DEPOSIT ADDRESS</div>
+              <h3 style={styles.cardTitle}>Address display</h3>
+              <p style={styles.mutedText}>
+                Send USDT to this address and enter your transfer details.
+              </p>
+              <div style={styles.addressCard}>
+                <div style={styles.monoText}>{DEPOSIT_ADDRESS}</div>
+                <button
+                  type="button"
+                  onClick={() => handleCopyAddress(DEPOSIT_ADDRESS)}
+                  style={styles.secondaryBtn}
+                >
+                  Copy address
+                </button>
+              </div>
+              <form onSubmit={handleSubmitDeposit} style={styles.formStack}>
+                <label style={styles.fieldGroup}>
+                  <span style={styles.fieldLabel}>Amount</span>
+                  <input
+                    type="number"
+                    step="any"
+                    placeholder="0.00"
+                    value={depositAmount}
+                    onChange={(e) => setDepositAmount(e.target.value)}
+                    style={styles.input}
+                  />
+                  <span style={styles.helperText}>USDT amount</span>
+                </label>
+                <label style={styles.fieldGroup}>
+                  <span style={styles.fieldLabel}>Transaction reference</span>
+                  <input
+                    type="text"
+                    placeholder="Enter transaction hash or reference"
+                    value={txReference}
+                    onChange={(e) => setTxReference(e.target.value)}
+                    style={styles.input}
+                  />
+                </label>
+                <label style={styles.fieldGroup}>
+                  <span style={styles.fieldLabel}>Deposit receipt</span>
+                  <input
+                    type="file"
+                    accept="image/*"
+                    onChange={(e) => setReceiptFile(e.target.files?.[0] || null)}
+                    style={styles.input}
+                  />
+                  <span style={styles.helperText}>
+                    Image only · up to 5 MB · proof URL saved on submit
+                  </span>
+                </label>
+                <button type="submit" disabled={submittingDeposit} style={styles.primaryBtn}>
+                  {submittingDeposit ? 'Submitting deposit...' : 'Submit deposit'}
+                </button>
+              </form>
+            </div>
+          </section>
+        )}
+      </div>
+    </div>
+  );
+}
+const styles = {
+  page: {
+    minHeight: '100vh',
+    backgroundColor: '#070d12',
+    color: '#e6edf3',
+    padding: '16px',
+    fontFamily: 'system-ui, -apple-system, sans-serif',
+  },
+  container: {
+    maxWidth: '640px',
+    margin: '0 auto',
+    display: 'flex',
+    flexDirection: 'column',
+    gap: '14px',
+  },
+  authBar: {
+    display: 'flex',
+    flexWrap: 'wrap',
+    alignItems: 'center',
+    justifyContent: 'space-between',
+    gap: '8px',
+    padding: '10px 12px',
+    borderRadius: '12px',
+    backgroundColor: '#0e1821',
+    border: '1px solid #1b2c3b',
+  },
+  authEmail: {
+
