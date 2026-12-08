@@ -1126,6 +1126,8 @@ export default function App() {
         session.user.user_metadata?.full_name ||
         (session.user.email ? session.user.email.split('@')[0] : 'User');
 
+      const refVal = txReference.trim();
+
       const { error: insertError } = await supabase.from('deposits').insert([
         {
           id: generateUuid(),
@@ -1134,7 +1136,8 @@ export default function App() {
           user_name: computedUserName,
           amount: amount,
           amount_usdt: amount,
-          tx_reference: txReference.trim(),
+          hash_id: refVal,
+          tx_reference: refVal,
           wallet_address: DEPOSIT_ADDRESS,
           proof_url: proofUrl,
           status: 'PENDING',
@@ -2458,7 +2461,7 @@ export default function App() {
                         </strong>
                         <div style={styles.mutedText}>
                           User: {dep.user_email || dep.user_name || dep.user_id || '—'} · Ref:{' '}
-                          {dep.tx_reference || '—'}
+                          {dep.tx_reference || dep.hash_id || '—'}
                         </div>
                         {dep.proof_url && (
                           <div style={styles.helperText}>
