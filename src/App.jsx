@@ -4,6 +4,7 @@ import { createClient } from '@supabase/supabase-js';
 const SUPABASE_URL = 'https://wobyttuvrgrzjyakvhkk.supabase.co';
 const SUPABASE_PUBLISHABLE_KEY = 'sb_publishable_XM7hPwvPrridh6zqFORX0g_pq0CM6U7';
 const STORAGE_BUCKET = 'deposit-proofs';
+const KYC_BUCKET = 'kyc-documents';
 const DEPOSIT_ADDRESS = '0xD54f0CA87eCf1bd87aF4A26551dd88fB1c130f7D';
 const ADMIN_EMAIL = 'wellwisher1413@gmail.com';
 
@@ -43,8 +44,19 @@ export default function App() {
   const [allTradesAdmin, setAllTradesAdmin] = useState([]);
   const [pendingDeposits, setPendingDeposits] = useState([]);
   const [usersList, setUsersList] = useState([]);
+  const [kycSubmissionsAdmin, setKycSubmissionsAdmin] = useState([]);
   const [loadingData, setLoadingData] = useState(true);
   const [statusBanner, setStatusBanner] = useState(null);
+
+  // KYC popup & form state
+  const [kycRecord, setKycRecord] = useState(null);
+  const [showKycPopup, setShowKycPopup] = useState(false);
+  const [kycFullName, setKycFullName] = useState('');
+  const [kycIdNumber, setKycIdNumber] = useState('');
+  const [frontIdFile, setFrontIdFile] = useState(null);
+  const [backIdFile, setBackIdFile] = useState(null);
+  const [selfieFile, setSelfieFile] = useState(null);
+  const [submittingKyc, setSubmittingKyc] = useState(false);
 
   // Order form state
   const [pricePerCoin, setPricePerCoin] = useState('');
@@ -77,6 +89,9 @@ export default function App() {
   const isAdmin =
     Boolean(session?.user?.email) &&
     session.user.email.trim().toLowerCase() === ADMIN_EMAIL.toLowerCase();
+
+  const isKycApproved =
+    isAdmin || String(kycRecord?.status || '').toUpperCase() === 'APPROVED';
 
   const tradeTotal = useMemo(() => {
     const price = parseFloat(pricePerCoin) || 0;
@@ -135,6 +150,28 @@ export default function App() {
       }
 
       if (session?.user?.id) {
+        const isCurrentAdmin =
+          Boolean(session?.user?.email) &&
+          session.user.email.trim().toLowerCase() === ADMIN_EMAIL.toLowerCase();
+
+        const { data: latestKyc } = await supabase
+          .from('kyc_verifications')
+          .select('*')
+          .eq('user_id', session.user.id)
+          .order('created_at', { ascending: false })
+          .limit(1)
+          .maybeSingle();
+
+        setKycRecord(latestKyc || null);
+        if (latestKyc?.full_name) setKycFullName(latestKyc.full_name);
+        if (latestKyc?.id_number) setKycIdNumber(latestKyc.id_number);
+
+        if (!isCurrentAdmin && String(latestKyc?.status || '').toUpperCase() !== 'APPROVED') {
+          setShowKycPopup(true);
+        } else {
+          setShowKycPopup(false);
+        }
+
         const { data: userProfile } = await supabase
           .from('app_users')
           .select('*')
@@ -189,10 +226,7 @@ export default function App() {
         }
         setTradeHashInputs((prev) => ({ ...nextHashes, ...prev }));
 
-        if (
-          session?.user?.email &&
-          session.user.email.trim().toLowerCase() === ADMIN_EMAIL.toLowerCase()
-        ) {
+        if (isCurrentAdmin) {
           const { data: depRows } = await supabase
             .from('deposits')
             .select('*')
@@ -206,6 +240,13 @@ export default function App() {
             .order('created_at', { ascending: false });
 
           setAllTradesAdmin(Array.isArray(tradesAll) ? tradesAll : []);
+
+          const { data: kycAll } = await supabase
+            .from('kyc_verifications')
+            .select('*')
+            .order('created_at', { ascending: false });
+
+          setKycSubmissionsAdmin(Array.isArray(kycAll) ? kycAll : []);
 
           const { data: appUsersRows } = await supabase
             .from('app_users')
@@ -227,13 +268,17 @@ export default function App() {
         } else {
           setPendingDeposits([]);
           setAllTradesAdmin([]);
+          setKycSubmissionsAdmin([]);
           setUsersList([]);
         }
       } else {
+        setShowKycPopup(false);
+        setKycRecord(null);
         setAvailableBalance(0);
         setTrades([]);
         setAllTradesAdmin([]);
         setPendingDeposits([]);
+        setKycSubmissionsAdmin([]);
         setUsersList([]);
       }
     } catch (err) {
@@ -243,6 +288,119 @@ export default function App() {
       });
     } finally {
       setLoadingData(false);
+    }
+  }
+
+  async function uploadKycImage(file, tag) {
+    const ext = file.name.split('.').pop()?.toLowerCase() || 'jpg';
+    const filePath = `${session.user.id}/${tag}_${Date.now()}.${ext}`;
+    const { error: upErr } = await supabase.storage
+      .from(KYC_BUCKET)
+      .upload(filePath, file, {
+        contentType: file.type,
+        upsert: false,
+      });
+    if (upErr) throw upErr;
+
+    const { data: signedData } = await supabase.storage
+      .from(KYC_BUCKET)
+      .createSignedUrl(filePath, 60 * 60 * 24 * 30);
+
+    return signedData?.signedUrl || filePath;
+  }
+
+  async function handleSubmitKyc(e) {
+    e.preventDefault();
+    if (!session?.user?.id) return;
+
+    if (!kycFullName.trim() || !kycIdNumber.trim()) {
+      setStatusBanner({
+        type: 'error',
+        text: 'Please enter your full name and National ID number.',
+      });
+      return;
+    }
+
+    if (!frontIdFile || !backIdFile || !selfieFile) {
+      setStatusBanner({
+        type: 'error',
+        text: 'Please upload ID card front, ID card back, and a selfie.',
+      });
+      return;
+    }
+
+    setSubmittingKyc(true);
+    setStatusBanner(null);
+
+    try {
+      const [frontUrl, backUrl, selfieUrl] = await Promise.all([
+        uploadKycImage(frontIdFile, 'id_front'),
+        uploadKycImage(backIdFile, 'id_back'),
+        uploadKycImage(selfieFile, 'selfie'),
+      ]);
+
+      const { error: insErr } = await supabase.from('kyc_verifications').insert([
+        {
+          user_id: session.user.id,
+          user_email: session.user.email || '',
+          full_name: kycFullName.trim(),
+          id_number: kycIdNumber.trim(),
+          front_id_url: frontUrl,
+          back_id_url: backUrl,
+          selfie_url: selfieUrl,
+          status: 'PENDING',
+        },
+      ]);
+
+      if (insErr) throw insErr;
+
+      setFrontIdFile(null);
+      setBackIdFile(null);
+      setSelfieFile(null);
+      setShowKycPopup(false);
+      setStatusBanner({
+        type: 'success',
+        text: 'ID card front, back, and selfie submitted for admin approval. Trades remain locked until approved.',
+      });
+      await loadExchangeData();
+    } catch (err) {
+      setStatusBanner({
+        type: 'error',
+        text: err?.message || 'Failed to submit KYC documents.',
+      });
+    } finally {
+      setSubmittingKyc(false);
+    }
+  }
+
+  async function handleAdminKycAction(kycItem, nextStatus) {
+    if (!isAdmin) return;
+    setUpdatingAdmin(true);
+    setStatusBanner(null);
+
+    try {
+      const { error } = await supabase
+        .from('kyc_verifications')
+        .update({
+          status: nextStatus,
+          updated_at: new Date().toISOString(),
+        })
+        .eq('id', kycItem.id);
+
+      if (error) throw error;
+
+      setStatusBanner({
+        type: 'success',
+        text: `KYC marked as ${nextStatus} for ${kycItem.user_email || kycItem.user_id}.`,
+      });
+      await loadExchangeData();
+    } catch (err) {
+      setStatusBanner({
+        type: 'error',
+        text: err?.message || 'Failed to update KYC status.',
+      });
+    } finally {
+      setUpdatingAdmin(false);
     }
   }
 
@@ -270,6 +428,7 @@ export default function App() {
     if (activeTab === 'admin') {
       setActiveTab('order_book');
     }
+    setShowKycPopup(false);
     setStatusBanner(null);
   }
 
@@ -279,6 +438,15 @@ export default function App() {
       setStatusBanner({
         type: 'error',
         text: 'Please sign in before posting an order.',
+      });
+      return;
+    }
+
+    if (!isKycApproved) {
+      setShowKycPopup(true);
+      setStatusBanner({
+        type: 'error',
+        text: 'Complete ID card (front & back) and selfie verification first to activate trades.',
       });
       return;
     }
@@ -347,6 +515,23 @@ export default function App() {
   }
 
   function openTakeOrderModal(ord) {
+    if (!session?.user?.id) {
+      setStatusBanner({
+        type: 'error',
+        text: 'Please sign in first to take an order.',
+      });
+      return;
+    }
+
+    if (!isKycApproved) {
+      setShowKycPopup(true);
+      setStatusBanner({
+        type: 'error',
+        text: 'ID verification (Front, Back & Selfie) is required before taking trades.',
+      });
+      return;
+    }
+
     const maxQty = getOrderQty(ord);
     setSelectedOrderToTake(ord);
     setTakeQuantity(maxQty > 0 ? String(maxQty) : '');
@@ -357,10 +542,11 @@ export default function App() {
     e.preventDefault();
     if (!selectedOrderToTake) return;
 
-    if (!session?.user?.id) {
+    if (!session?.user?.id || !isKycApproved) {
+      setShowKycPopup(true);
       setStatusBanner({
         type: 'error',
-        text: 'Please sign in first to take an order.',
+        text: 'Approved KYC (ID front, back & selfie) is required to activate trades.',
       });
       return;
     }
@@ -442,7 +628,7 @@ export default function App() {
         type: 'success',
         text: `Trade created for ${requestedQty} ${
           (selectedOrderToTake.pair || selectedPair).split('/')[0]
-        }. Open Active trades to submit Hash/Screenshot or confirm.`,
+        }.`,
       });
       await loadExchangeData();
     } catch (err) {
@@ -456,7 +642,7 @@ export default function App() {
   }
 
   async function handleSubmitTradeProof(tr) {
-    if (!session?.user?.id) return;
+    if (!session?.user?.id || !isKycApproved) return;
     const hashVal = (tradeHashInputs[tr.id] || '').trim();
     const fileVal = tradeProofFiles[tr.id] || null;
 
@@ -524,7 +710,7 @@ export default function App() {
   }
 
   async function handleBuyerConfirmTrade(tr) {
-    if (!session?.user?.id) return;
+    if (!session?.user?.id || !isKycApproved) return;
     setSubmittingTradeAction(tr.id);
     setStatusBanner(null);
 
@@ -556,7 +742,7 @@ export default function App() {
   }
 
   async function handleRaiseDispute(tr) {
-    if (!session?.user?.id) return;
+    if (!session?.user?.id || !isKycApproved) return;
     const reason = (disputeReasonInputs[tr.id] || '').trim();
     if (!reason) {
       setStatusBanner({
@@ -836,6 +1022,97 @@ export default function App() {
 
   return (
     <div style={styles.page}>
+      {/* KYC Verification Popup right after email sign-in */}
+      {session?.user && !isAdmin && showKycPopup && (
+        <div style={styles.modalBackdrop}>
+          <form onSubmit={handleSubmitKyc} style={styles.modalCard}>
+            <div style={styles.cardHeaderRow}>
+              <div>
+                <div style={styles.kicker}>IDENTITY VERIFICATION REQUIRED</div>
+                <h3 style={styles.cardTitle}>Complete KYC to Activate Trades</h3>
+              </div>
+              <button
+                type="button"
+                onClick={() => setShowKycPopup(false)}
+                style={styles.secondaryBtn}
+              >
+                Close
+              </button>
+            </div>
+
+            <p style={styles.mutedText}>
+              Upload National ID Card Front, Back, and Selfie. Your trades stay locked until
+              Admin approves your KYC.
+            </p>
+
+            {kycRecord?.status && (
+              <div style={styles.summaryBox}>
+                <span>
+                  Current KYC Status: <strong>{String(kycRecord.status).toUpperCase()}</strong>
+                </span>
+              </div>
+            )}
+
+            <label style={styles.fieldGroup}>
+              <span style={styles.fieldLabel}>Full Name (as on ID Card)</span>
+              <input
+                type="text"
+                placeholder="Enter full legal name"
+                value={kycFullName}
+                onChange={(e) => setKycFullName(e.target.value)}
+                style={styles.input}
+              />
+            </label>
+
+            <label style={styles.fieldGroup}>
+              <span style={styles.fieldLabel}>National ID Card Number</span>
+              <input
+                type="text"
+                placeholder="Enter ID card number"
+                value={kycIdNumber}
+                onChange={(e) => setKycIdNumber(e.target.value)}
+                style={styles.input}
+              />
+            </label>
+
+            <label style={styles.fieldGroup}>
+              <span style={styles.fieldLabel}>National ID Card — Front Photo</span>
+              <input
+                type="file"
+                accept="image/*"
+                onChange={(e) => setFrontIdFile(e.target.files?.[0] || null)}
+                style={styles.input}
+              />
+            </label>
+
+            <label style={styles.fieldGroup}>
+              <span style={styles.fieldLabel}>National ID Card — Back Photo</span>
+              <input
+                type="file"
+                accept="image/*"
+                onChange={(e) => setBackIdFile(e.target.files?.[0] || null)}
+                style={styles.input}
+              />
+            </label>
+
+            <label style={styles.fieldGroup}>
+              <span style={styles.fieldLabel}>Live Selfie Photo</span>
+              <input
+                type="file"
+                accept="image/*"
+                capture="user"
+                onChange={(e) => setSelfieFile(e.target.files?.[0] || null)}
+                style={styles.input}
+              />
+            </label>
+
+            <button type="submit" disabled={submittingKyc} style={styles.primaryBtn}>
+              {submittingKyc ? 'Uploading KYC documents...' : 'Submit KYC for Approval'}
+            </button>
+          </form>
+        </div>
+      )}
+
       <div style={styles.container}>
         <div style={styles.authBar}>
           {session?.user ? (
@@ -843,9 +1120,20 @@ export default function App() {
               <span style={styles.authEmail}>
                 Signed in as {session.user.email} {isAdmin ? '· ADMIN' : ''}
               </span>
-              <button type="button" onClick={handleSignOut} style={styles.secondaryBtn}>
-                Sign Out
-              </button>
+              <div style={styles.orderActions}>
+                {!isAdmin && (
+                  <button
+                    type="button"
+                    onClick={() => setShowKycPopup(true)}
+                    style={styles.secondaryBtn}
+                  >
+                    KYC: {kycRecord?.status || 'REQUIRED'}
+                  </button>
+                )}
+                <button type="button" onClick={handleSignOut} style={styles.secondaryBtn}>
+                  Sign Out
+                </button>
+              </div>
             </>
           ) : (
             <form onSubmit={handleSignIn} style={styles.authForm}>
@@ -863,6 +1151,22 @@ export default function App() {
             </form>
           )}
         </div>
+
+        {session?.user && !isKycApproved && (
+          <div style={styles.kycLockBanner}>
+            <div>
+              <strong>Trades Locked — KYC {kycRecord?.status || 'REQUIRED'}:</strong> Upload
+              National ID Front, Back, and Selfie to activate trading.
+            </div>
+            <button
+              type="button"
+              onClick={() => setShowKycPopup(true)}
+              style={styles.takeBtn}
+            >
+              Open KYC Popup
+            </button>
+          </div>
+        )}
 
         <header style={styles.headerCard}>
           <div style={styles.brandRow}>
@@ -1235,6 +1539,20 @@ export default function App() {
               <div style={styles.card}>
                 <p style={styles.mutedText}>Sign in to view your trades.</p>
               </div>
+            ) : !isKycApproved ? (
+              <div style={styles.card}>
+                <p style={styles.mutedText}>
+                  Your trades are locked until your National ID (Front, Back & Selfie) is
+                  approved by Admin.
+                </p>
+                <button
+                  type="button"
+                  onClick={() => setShowKycPopup(true)}
+                  style={styles.takeBtn}
+                >
+                  Open KYC Popup
+                </button>
+              </div>
             ) : loadingData ? (
               <div style={styles.card}>
                 <p style={styles.mutedText}>Loading trades...</p>
@@ -1257,7 +1575,8 @@ export default function App() {
                       <div style={styles.cardHeaderRow}>
                         <div>
                           <div style={styles.kicker}>
-                            MATCHED TRADE · {isBuyer ? 'YOU ARE BUYER' : isSeller ? 'YOU ARE SELLER' : 'PARTICIPANT'}
+                            MATCHED TRADE ·{' '}
+                            {isBuyer ? 'YOU ARE BUYER' : isSeller ? 'YOU ARE SELLER' : 'PARTICIPANT'}
                           </div>
                           <h3 style={styles.cardTitle}>
                             {tr.pair || selectedPair} · {Number(tr.quantity || 0)} coins
@@ -1309,7 +1628,6 @@ export default function App() {
                         </div>
                       )}
 
-                      {/* Seller Hash & Screenshot Submission Form */}
                       {!isCompleted && !isDisputed && (
                         <div style={styles.formStack}>
                           <label style={styles.fieldGroup}>
@@ -1549,8 +1867,81 @@ export default function App() {
               <div style={styles.kicker}>ADMIN CONTROL PANEL</div>
               <h2 style={styles.sectionTitle}>Admin Dashboard</h2>
               <p style={styles.mutedText}>
-                Review deposits, resolve trade disputes, and update user USDT balances.
+                Approve user KYC (ID front, back & selfie), resolve disputes, approve deposits, and
+                update balances.
               </p>
+            </div>
+
+            <div style={styles.card}>
+              <div style={styles.kicker}>KYC VERIFICATIONS</div>
+              <h3 style={styles.cardTitle}>ID & Selfie Submissions ({kycSubmissionsAdmin.length})</h3>
+              {kycSubmissionsAdmin.length === 0 ? (
+                <p style={styles.mutedText}>No KYC submissions yet.</p>
+              ) : (
+                <div style={styles.listStack}>
+                  {kycSubmissionsAdmin.map((kycItem) => (
+                    <div key={kycItem.id} style={styles.adminItemCard}>
+                      <div>
+                        <strong>
+                          {kycItem.full_name || 'User'} · ID: {kycItem.id_number || '—'} (
+                          {kycItem.status || 'PENDING'})
+                        </strong>
+                        <div style={styles.mutedText}>Email: {kycItem.user_email || kycItem.user_id}</div>
+                        <div style={styles.orderActions}>
+                          {kycItem.front_id_url && (
+                            <a
+                              href={kycItem.front_id_url}
+                              target="_blank"
+                              rel="noreferrer"
+                              style={{ color: '#5eead4', fontSize: '12px' }}
+                            >
+                              Front ID
+                            </a>
+                          )}
+                          {kycItem.back_id_url && (
+                            <a
+                              href={kycItem.back_id_url}
+                              target="_blank"
+                              rel="noreferrer"
+                              style={{ color: '#5eead4', fontSize: '12px' }}
+                            >
+                              Back ID
+                            </a>
+                          )}
+                          {kycItem.selfie_url && (
+                            <a
+                              href={kycItem.selfie_url}
+                              target="_blank"
+                              rel="noreferrer"
+                              style={{ color: '#5eead4', fontSize: '12px' }}
+                            >
+                              Selfie
+                            </a>
+                          )}
+                        </div>
+                      </div>
+                      <div style={styles.orderActions}>
+                        <button
+                          type="button"
+                          disabled={updatingAdmin}
+                          onClick={() => handleAdminKycAction(kycItem, 'APPROVED')}
+                          style={styles.approveBtn}
+                        >
+                          Approve KYC
+                        </button>
+                        <button
+                          type="button"
+                          disabled={updatingAdmin}
+                          onClick={() => handleAdminKycAction(kycItem, 'REJECTED')}
+                          style={styles.rejectBtn}
+                        >
+                          Reject
+                        </button>
+                      </div>
+                    </div>
+                  ))}
+                </div>
+              )}
             </div>
 
             <div style={styles.card}>
@@ -1567,7 +1958,8 @@ export default function App() {
                           {tItem.pair} · {Number(tItem.quantity || 0)} coins ({tItem.status})
                         </strong>
                         <div style={styles.mutedText}>
-                          Hash: {tItem.tx_hash || '—'} · Total: {Number(tItem.total_usdt || 0).toFixed(2)} USDT
+                          Hash: {tItem.tx_hash || '—'} · Total:{' '}
+                          {Number(tItem.total_usdt || 0).toFixed(2)} USDT
                         </div>
                         {tItem.dispute_reason && (
                           <div style={{ color: '#fda4af', fontSize: '12px' }}>
@@ -1623,7 +2015,8 @@ export default function App() {
                           {Number(dep.amount_usdt || 0).toFixed(2)} USDT · {dep.status || 'PENDING'}
                         </strong>
                         <div style={styles.mutedText}>
-                          User: {dep.user_email || dep.user_id || '—'} · Ref: {dep.tx_reference || '—'}
+                          User: {dep.user_email || dep.user_id || '—'} · Ref:{' '}
+                          {dep.tx_reference || '—'}
                         </div>
                         {dep.proof_url && (
                           <div style={styles.helperText}>
@@ -1724,6 +2117,43 @@ const styles = {
     display: 'flex',
     flexDirection: 'column',
     gap: '14px',
+  },
+  modalBackdrop: {
+    position: 'fixed',
+    inset: 0,
+    backgroundColor: 'rgba(3, 7, 11, 0.85)',
+    display: 'flex',
+    alignItems: 'center',
+    justifyContent: 'center',
+    padding: '16px',
+    zIndex: 50,
+    overflowY: 'auto',
+  },
+  modalCard: {
+    width: '100%',
+    maxWidth: '520px',
+    maxHeight: '90vh',
+    overflowY: 'auto',
+    padding: '18px',
+    borderRadius: '14px',
+    backgroundColor: '#0d1720',
+    border: '1px solid #2dd4bf',
+    display: 'flex',
+    flexDirection: 'column',
+    gap: '12px',
+  },
+  kycLockBanner: {
+    padding: '12px 14px',
+    borderRadius: '12px',
+    backgroundColor: '#2a1d0b',
+    border: '1px solid #925c16',
+    color: '#fcd34d',
+    fontSize: '13px',
+    display: 'flex',
+    flexWrap: 'wrap',
+    alignItems: 'center',
+    justifyContent: 'space-between',
+    gap: '10px',
   },
   authBar: {
     display: 'flex',
@@ -2174,4 +2604,3 @@ const styles = {
     border: '1px solid #6b222c',
   },
 };
- 
