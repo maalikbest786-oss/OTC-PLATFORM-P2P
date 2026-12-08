@@ -34,8 +34,18 @@ export default function App() {
   const [selectedPair, setSelectedPair] = useState(INITIAL_PAIRS[0]);
   const [orderSide, setOrderSide] = useState('buy'); // 'buy' | 'sell'
   const [session, setSession] = useState(null);
+
+  // Auth: Email + Password login, Magic Link/OTP signup, Forgot Password, Set Password
+  const [authMode, setAuthMode] = useState('password'); // 'password' | 'email_link'
   const [authEmail, setAuthEmail] = useState('');
+  const [authPassword, setAuthPassword] = useState('');
   const [authMessage, setAuthMessage] = useState('');
+  const [authBusy, setAuthBusy] = useState(false);
+
+  const [showSetPasswordModal, setShowSetPasswordModal] = useState(false);
+  const [newPassword, setNewPassword] = useState('');
+  const [confirmPassword, setConfirmPassword] = useState('');
+  const [savingPassword, setSavingPassword] = useState(false);
 
   // Balance & database state
   const [availableBalance, setAvailableBalance] = useState(0);
@@ -114,13 +124,24 @@ export default function App() {
 
     supabase.auth.getSession().then(({ data }) => {
       if (mounted) {
-        setSession(data.session ?? null);
+        const nextSess = data.session ?? null;
+        setSession(nextSess);
+        if (nextSess?.user) {
+          checkPasswordSetupNeeded(nextSess.user);
+        }
       }
     });
 
-    const { data: authListener } = supabase.auth.onAuthStateChange((_event, nextSession) => {
+    const { data: authListener } = supabase.auth.onAuthStateChange((event, nextSession) => {
       if (mounted) {
         setSession(nextSession ?? null);
+        if (event === 'PASSWORD_RECOVERY' && nextSession?.user) {
+          setShowSetPasswordModal(true);
+        } else if (nextSession?.user) {
+          checkPasswordSetupNeeded(nextSession.user);
+        } else {
+          setShowSetPasswordModal(false);
+        }
       }
     });
 
@@ -129,6 +150,15 @@ export default function App() {
       authListener?.subscription?.unsubscribe();
     };
   }, []);
+
+  function checkPasswordSetupNeeded(user) {
+    const hasSetPassword = Boolean(user?.user_metadata?.password_set);
+    if (!hasSetPassword) {
+      setShowSetPasswordModal(true);
+    } else {
+      setShowSetPasswordModal(false);
+    }
+  }
 
   useEffect(() => {
     loadExchangeData();
@@ -166,8 +196,11 @@ export default function App() {
         if (latestKyc?.full_name) setKycFullName(latestKyc.full_name);
         if (latestKyc?.id_number) setKycIdNumber(latestKyc.id_number);
 
+        const passwordAlreadySet = Boolean(session?.user?.user_metadata?.password_set);
         if (!isCurrentAdmin && String(latestKyc?.status || '').toUpperCase() !== 'APPROVED') {
-          setShowKycPopup(true);
+          if (passwordAlreadySet) {
+            setShowKycPopup(true);
+          }
         } else {
           setShowKycPopup(false);
         }
@@ -273,6 +306,7 @@ export default function App() {
         }
       } else {
         setShowKycPopup(false);
+        setShowSetPasswordModal(false);
         setKycRecord(null);
         setAvailableBalance(0);
         setTrades([]);
@@ -291,19 +325,178 @@ export default function App() {
     }
   }
 
+  async function handlePasswordSignIn(e) {
+    e.preventDefault();
+    setAuthMessage('');
+    if (!authEmail.trim() || !authPassword) {
+      setAuthMessage('Enter both email and password.');
+      return;
+    }
+
+    setAuthBusy(true);
+    try {
+      const { data, error } = await supabase.auth.signInWithPassword({
+        email: authEmail.trim(),
+        password: authPassword,
+      });
+
+      if (error) {
+        setAuthMessage(error.message);
+      } else if (data?.user) {
+        await supabase.auth.updateUser({ data: { password_set: true } });
+        setAuthPassword('');
+        setAuthMessage('Signed in successfully.');
+      }
+    } finally {
+      setAuthBusy(false);
+    }
+  }
+
+  async function handleEmailOtpSignUp(e) {
+    e.preventDefault();
+    setAuthMessage('');
+    if (!authEmail.trim()) {
+      setAuthMessage('Enter your email address first.');
+      return;
+    }
+
+    setAuthBusy(true);
+    try {
+      const { error } = await supabase.auth.signInWithOtp({
+        email: authEmail.trim(),
+        options: {
+          emailRedirectTo: window.location.origin,
+        },
+      });
+
+      if (error) {
+        setAuthMessage(error.message);
+      } else {
+        setAuthMessage(
+          'Email verification link sent. Open it to sign in and set your password.'
+        );
+      }
+    } finally {
+      setAuthBusy(false);
+    }
+  }
+
+  async function handleForgotPassword() {
+    setAuthMessage('');
+    if (!authEmail.trim()) {
+      setAuthMessage('Enter your email above, then click Forgot Password.');
+      return;
+    }
+
+    setAuthBusy(true);
+    try {
+      const { error } = await supabase.auth.resetPasswordForEmail(authEmail.trim(), {
+        redirectTo: window.location.origin,
+      });
+
+      if (error) {
+        setAuthMessage(error.message);
+      } else {
+        setAuthMessage('Password reset email sent. Check your inbox or spam folder.');
+      }
+    } finally {
+      setAuthBusy(false);
+    }
+  }
+
+  async function handleSaveNewPassword(e) {
+    e.preventDefault();
+    if (!newPassword || newPassword.length < 6) {
+      setStatusBanner({
+        type: 'error',
+        text: 'Password must be at least 6 characters long.',
+      });
+      return;
+    }
+
+    if (newPassword !== confirmPassword) {
+      setStatusBanner({
+        type: 'error',
+        text: 'Password and confirm password do not match.',
+      });
+      return;
+    }
+
+    setSavingPassword(true);
+    setStatusBanner(null);
+
+    try {
+      const { data, error } = await supabase.auth.updateUser({
+        password: newPassword,
+        data: { password_set: true },
+      });
+
+      if (error) throw error;
+
+      setNewPassword('');
+      setConfirmPassword('');
+      setShowSetPasswordModal(false);
+      setStatusBanner({
+        type: 'success',
+        text: 'Password set! Next time you can log in directly with your email and password.',
+      });
+
+      const currentEmail = data?.user?.email || session?.user?.email || '';
+      const isCurrentAdmin =
+        Boolean(currentEmail) &&
+        currentEmail.trim().toLowerCase() === ADMIN_EMAIL.toLowerCase();
+      if (!isCurrentAdmin && String(kycRecord?.status || '').toUpperCase() !== 'APPROVED') {
+        setShowKycPopup(true);
+      }
+    } catch (err) {
+      setStatusBanner({
+        type: 'error',
+        text: err?.message || 'Failed to save password.',
+      });
+    } finally {
+      setSavingPassword(false);
+    }
+  }
+
+  async function handleSignOut() {
+    await supabase.auth.signOut();
+    if (activeTab === 'admin') {
+      setActiveTab('order_book');
+    }
+    setShowKycPopup(false);
+    setShowSetPasswordModal(false);
+    setStatusBanner(null);
+  }
+
   async function uploadKycImage(file, tag) {
     const ext = file.name.split('.').pop()?.toLowerCase() || 'jpg';
     const filePath = `${session.user.id}/${tag}_${Date.now()}.${ext}`;
-    const { error: upErr } = await supabase.storage
+
+    let bucketUsed = KYC_BUCKET;
+    let { error: upErr } = await supabase.storage
       .from(KYC_BUCKET)
       .upload(filePath, file, {
         contentType: file.type,
         upsert: false,
       });
-    if (upErr) throw upErr;
+
+    if (upErr) {
+      bucketUsed = STORAGE_BUCKET;
+      const fallbackRes = await supabase.storage
+        .from(STORAGE_BUCKET)
+        .upload(`kyc/${filePath}`, file, {
+          contentType: file.type,
+          upsert: false,
+        });
+      if (fallbackRes.error) throw fallbackRes.error;
+      const { data: pubFallback } = supabase.storage
+        .from(STORAGE_BUCKET)
+        .getPublicUrl(`kyc/${filePath}`);
+      return pubFallback?.publicUrl || `kyc/${filePath}`;
+    }
 
     const { data: signedData } = await supabase.storage
-      .from(KYC_BUCKET)
+      .from(bucketUsed)
       .createSignedUrl(filePath, 60 * 60 * 24 * 30);
 
     return signedData?.signedUrl || filePath;
@@ -402,34 +595,6 @@ export default function App() {
     } finally {
       setUpdatingAdmin(false);
     }
-  }
-
-  async function handleSignIn(e) {
-    e.preventDefault();
-    setAuthMessage('');
-    if (!authEmail.trim()) return;
-
-    const { error } = await supabase.auth.signInWithOtp({
-      email: authEmail.trim(),
-      options: {
-        emailRedirectTo: window.location.origin,
-      },
-    });
-
-    if (error) {
-      setAuthMessage(error.message);
-    } else {
-      setAuthMessage('Sign-in link sent. Check your email inbox.');
-    }
-  }
-
-  async function handleSignOut() {
-    await supabase.auth.signOut();
-    if (activeTab === 'admin') {
-      setActiveTab('order_book');
-    }
-    setShowKycPopup(false);
-    setStatusBanner(null);
   }
 
   async function handlePostOrder(e) {
@@ -1022,8 +1187,60 @@ export default function App() {
 
   return (
     <div style={styles.page}>
-      {/* KYC Verification Popup right after email sign-in */}
-      {session?.user && !isAdmin && showKycPopup && (
+      {/* Set Password Modal right after first email sign-up / recovery */}
+      {session?.user && showSetPasswordModal && (
+        <div style={styles.modalBackdrop}>
+          <form onSubmit={handleSaveNewPassword} style={styles.modalCard}>
+            <div style={styles.cardHeaderRow}>
+              <div>
+                <div style={styles.kicker}>ACCOUNT SECURITY</div>
+                <h3 style={styles.cardTitle}>Set Your Password</h3>
+              </div>
+              <button
+                type="button"
+                onClick={() => setShowSetPasswordModal(false)}
+                style={styles.secondaryBtn}
+              >
+                Later
+              </button>
+            </div>
+
+            <p style={styles.mutedText}>
+              Set a password once. Next time you can log in directly with your email and
+              password without waiting for an email link.
+            </p>
+
+            <label style={styles.fieldGroup}>
+              <span style={styles.fieldLabel}>New Password</span>
+              <input
+                type="password"
+                placeholder="At least 6 characters"
+                value={newPassword}
+                onChange={(e) => setNewPassword(e.target.value)}
+                style={styles.input}
+              />
+            </label>
+
+            <label style={styles.fieldGroup}>
+              <span style={styles.fieldLabel}>Confirm Password</span>
+              <input
+                type="password"
+                placeholder="Re-enter new password"
+                value={confirmPassword}
+                onChange={(e) => setConfirmPassword(e.target.value)}
+                style={styles.input}
+              />
+            </label>
+
+            <button type="submit" disabled={savingPassword} style={styles.primaryBtn}>
+              {savingPassword ? 'Saving password...' : 'Save Password & Continue'}
+            </button>
+          </form>
+        </div>
+      )}
+
+      {/* KYC Verification Popup */}
+      {session?.user && !isAdmin && !showSetPasswordModal && showKycPopup && (
         <div style={styles.modalBackdrop}>
           <form onSubmit={handleSubmitKyc} style={styles.modalCard}>
             <div style={styles.cardHeaderRow}>
@@ -1121,6 +1338,13 @@ export default function App() {
                 Signed in as {session.user.email} {isAdmin ? '· ADMIN' : ''}
               </span>
               <div style={styles.orderActions}>
+                <button
+                  type="button"
+                  onClick={() => setShowSetPasswordModal(true)}
+                  style={styles.secondaryBtn}
+                >
+                  Change Password
+                </button>
                 {!isAdmin && (
                   <button
                     type="button"
@@ -1136,19 +1360,81 @@ export default function App() {
               </div>
             </>
           ) : (
-            <form onSubmit={handleSignIn} style={styles.authForm}>
-              <input
-                type="email"
-                placeholder="Enter your email to sign in"
-                value={authEmail}
-                onChange={(e) => setAuthEmail(e.target.value)}
-                style={styles.inputCompact}
-              />
-              <button type="submit" style={styles.primaryBtnCompact}>
-                Sign In
-              </button>
+            <div style={styles.authStack}>
+              <div style={styles.authModeRow}>
+                <button
+                  type="button"
+                  onClick={() => {
+                    setAuthMode('password');
+                    setAuthMessage('');
+                  }}
+                  style={{
+                    ...styles.modePill,
+                    ...(authMode === 'password' ? styles.modePillActive : {}),
+                  }}
+                >
+                  Email + Password Login
+                </button>
+                <button
+                  type="button"
+                  onClick={() => {
+                    setAuthMode('email_link');
+                    setAuthMessage('');
+                  }}
+                  style={{
+                    ...styles.modePill,
+                    ...(authMode === 'email_link' ? styles.modePillActive : {}),
+                  }}
+                >
+                  First-Time Email Signup
+                </button>
+              </div>
+
+              {authMode === 'password' ? (
+                <form onSubmit={handlePasswordSignIn} style={styles.authForm}>
+                  <input
+                    type="email"
+                    placeholder="Email address"
+                    value={authEmail}
+                    onChange={(e) => setAuthEmail(e.target.value)}
+                    style={styles.inputCompact}
+                  />
+                  <input
+                    type="password"
+                    placeholder="Password"
+                    value={authPassword}
+                    onChange={(e) => setAuthPassword(e.target.value)}
+                    style={styles.inputCompact}
+                  />
+                  <button type="submit" disabled={authBusy} style={styles.primaryBtnCompact}>
+                    {authBusy ? 'Signing in...' : 'Log In'}
+                  </button>
+                  <button
+                    type="button"
+                    disabled={authBusy}
+                    onClick={handleForgotPassword}
+                    style={styles.secondaryBtn}
+                  >
+                    Forgot Password
+                  </button>
+                </form>
+              ) : (
+                <form onSubmit={handleEmailOtpSignUp} style={styles.authForm}>
+                  <input
+                    type="email"
+                    placeholder="Enter email for first-time signup link"
+                    value={authEmail}
+                    onChange={(e) => setAuthEmail(e.target.value)}
+                    style={styles.inputCompact}
+                  />
+                  <button type="submit" disabled={authBusy} style={styles.primaryBtnCompact}>
+                    {authBusy ? 'Sending...' : 'Send Signup Link'}
+                  </button>
+                </form>
+              )}
+
               {authMessage && <span style={styles.helperText}>{authMessage}</span>}
-            </form>
+            </div>
           )}
         </div>
 
@@ -1886,7 +2172,9 @@ export default function App() {
                           {kycItem.full_name || 'User'} · ID: {kycItem.id_number || '—'} (
                           {kycItem.status || 'PENDING'})
                         </strong>
-                        <div style={styles.mutedText}>Email: {kycItem.user_email || kycItem.user_id}</div>
+                        <div style={styles.mutedText}>
+                          Email: {kycItem.user_email || kycItem.user_id}
+                        </div>
                         <div style={styles.orderActions}>
                           {kycItem.front_id_url && (
                             <a
@@ -2166,6 +2454,32 @@ const styles = {
     backgroundColor: '#0e1821',
     border: '1px solid #1b2c3b',
   },
+  authStack: {
+    display: 'flex',
+    flexDirection: 'column',
+    gap: '8px',
+    width: '100%',
+  },
+  authModeRow: {
+    display: 'flex',
+    flexWrap: 'wrap',
+    gap: '8px',
+  },
+  modePill: {
+    padding: '6px 12px',
+    borderRadius: '8px',
+    border: '1px solid #223647',
+    backgroundColor: '#081017',
+    color: '#94a3b8',
+    fontSize: '12px',
+    fontWeight: 600,
+    cursor: 'pointer',
+  },
+  modePillActive: {
+    backgroundColor: '#122c2b',
+    borderColor: '#2dd4bf',
+    color: '#5eead4',
+  },
   authEmail: {
     fontSize: '13px',
     color: '#cbd5e1',
@@ -2394,7 +2708,7 @@ const styles = {
   },
   inputCompact: {
     flex: 1,
-    minWidth: '180px',
+    minWidth: '160px',
     padding: '8px 10px',
     borderRadius: '8px',
     border: '1px solid #223647',
