@@ -40,6 +40,7 @@ export default function App() {
   const [availableBalance, setAvailableBalance] = useState(0);
   const [orders, setOrders] = useState([]);
   const [trades, setTrades] = useState([]);
+  const [allTradesAdmin, setAllTradesAdmin] = useState([]);
   const [pendingDeposits, setPendingDeposits] = useState([]);
   const [usersList, setUsersList] = useState([]);
   const [loadingData, setLoadingData] = useState(true);
@@ -51,10 +52,17 @@ export default function App() {
   const [receivingWallet, setReceivingWallet] = useState('');
   const [submittingOrder, setSubmittingOrder] = useState(false);
 
-  // Take / Partial Fill order modal state
+  // Take / Partial Fill order state
   const [selectedOrderToTake, setSelectedOrderToTake] = useState(null);
   const [takeQuantity, setTakeQuantity] = useState('');
   const [takingOrder, setTakingOrder] = useState(false);
+
+  // Active trade proof & dispute per-trade state
+  const [tradeHashInputs, setTradeHashInputs] = useState({});
+  const [tradeProofFiles, setTradeProofFiles] = useState({});
+  const [disputeBoxOpen, setDisputeBoxOpen] = useState({});
+  const [disputeReasonInputs, setDisputeReasonInputs] = useState({});
+  const [submittingTradeAction, setSubmittingTradeAction] = useState(null);
 
   // Deposit form state
   const [depositAmount, setDepositAmount] = useState('');
@@ -146,7 +154,13 @@ export default function App() {
           setAvailableBalance(0);
         }
 
-        const { data: userTrades } = await supabase
+        const { data: matchedTrades } = await supabase
+          .from('trades')
+          .select('*')
+          .or(`buyer_id.eq.${session.user.id},seller_id.eq.${session.user.id}`)
+          .order('created_at', { ascending: false });
+
+        const { data: userOrders } = await supabase
           .from('orders')
           .select('*')
           .or(
@@ -154,11 +168,26 @@ export default function App() {
           )
           .order('created_at', { ascending: false });
 
-        if (Array.isArray(userTrades)) {
-          setTrades(userTrades);
-        } else {
-          setTrades([]);
+        const combinedList = [];
+        if (Array.isArray(matchedTrades)) {
+          matchedTrades.forEach((t) =>
+            combinedList.push({ ...t, _recordType: 'MATCHED_TRADE' })
+          );
         }
+        if (Array.isArray(userOrders)) {
+          userOrders.forEach((o) =>
+            combinedList.push({ ...o, _recordType: 'ORDER_LISTING' })
+          );
+        }
+        setTrades(combinedList);
+
+        const nextHashes = {};
+        if (Array.isArray(matchedTrades)) {
+          matchedTrades.forEach((t) => {
+            if (t.tx_hash) nextHashes[t.id] = t.tx_hash;
+          });
+        }
+        setTradeHashInputs((prev) => ({ ...nextHashes, ...prev }));
 
         if (
           session?.user?.email &&
@@ -170,6 +199,13 @@ export default function App() {
             .order('created_at', { ascending: false });
 
           setPendingDeposits(Array.isArray(depRows) ? depRows : []);
+
+          const { data: tradesAll } = await supabase
+            .from('trades')
+            .select('*')
+            .order('created_at', { ascending: false });
+
+          setAllTradesAdmin(Array.isArray(tradesAll) ? tradesAll : []);
 
           const { data: appUsersRows } = await supabase
             .from('app_users')
@@ -190,11 +226,13 @@ export default function App() {
           }
         } else {
           setPendingDeposits([]);
+          setAllTradesAdmin([]);
           setUsersList([]);
         }
       } else {
         setAvailableBalance(0);
         setTrades([]);
+        setAllTradesAdmin([]);
         setPendingDeposits([]);
         setUsersList([]);
       }
@@ -379,8 +417,7 @@ export default function App() {
 
       if (updateOrderError) throw updateOrderError;
 
-      // Record matched trade if trades table exists
-      await supabase.from('trades').insert([
+      const { error: tradeInsertError } = await supabase.from('trades').insert([
         {
           order_id: selectedOrderToTake.id,
           pair: selectedOrderToTake.pair || selectedPair,
@@ -390,17 +427,22 @@ export default function App() {
           price_per_coin: priceVal,
           quantity: requestedQty,
           total_usdt: takenUsdt,
-          status: 'ACTIVE',
+          seller_sent: false,
+          buyer_confirmed: false,
+          status: 'AWAITING_PAYMENT',
         },
       ]);
 
+      if (tradeInsertError) throw tradeInsertError;
+
       setSelectedOrderToTake(null);
       setTakeQuantity('');
+      setActiveTab('active_trades');
       setStatusBanner({
         type: 'success',
-        text: isFullFill
-          ? `Full order (${requestedQty}) accepted.`
-          : `Partial quantity (${requestedQty}) accepted. Remaining: ${nextQty}.`,
+        text: `Trade created for ${requestedQty} ${
+          (selectedOrderToTake.pair || selectedPair).split('/')[0]
+        }. Open Active trades to submit Hash/Screenshot or confirm.`,
       });
       await loadExchangeData();
     } catch (err) {
@@ -410,6 +452,180 @@ export default function App() {
       });
     } finally {
       setTakingOrder(false);
+    }
+  }
+
+  async function handleSubmitTradeProof(tr) {
+    if (!session?.user?.id) return;
+    const hashVal = (tradeHashInputs[tr.id] || '').trim();
+    const fileVal = tradeProofFiles[tr.id] || null;
+
+    if (!hashVal && !fileVal) {
+      setStatusBanner({
+        type: 'error',
+        text: 'Enter a Transaction Hash / Reference or upload a screenshot proof.',
+      });
+      return;
+    }
+
+    setSubmittingTradeAction(tr.id);
+    setStatusBanner(null);
+
+    try {
+      let uploadedUrl = tr.proof_url || null;
+
+      if (fileVal) {
+        const ext = fileVal.name.split('.').pop()?.toLowerCase() || 'png';
+        const path = `trade-proofs/${session.user.id}/${tr.id}_${Date.now()}.${ext}`;
+
+        const { error: uploadErr } = await supabase.storage
+          .from(STORAGE_BUCKET)
+          .upload(path, fileVal, {
+            contentType: fileVal.type,
+            upsert: false,
+          });
+
+        if (uploadErr) throw uploadErr;
+
+        const { data: pub } = supabase.storage
+          .from(STORAGE_BUCKET)
+          .getPublicUrl(path);
+
+        uploadedUrl = pub?.publicUrl || uploadedUrl;
+      }
+
+      const { error: updErr } = await supabase
+        .from('trades')
+        .update({
+          tx_hash: hashVal || tr.tx_hash || null,
+          proof_url: uploadedUrl,
+          seller_sent: true,
+          status: 'SENT_AWAITING_BUYER',
+          updated_at: new Date().toISOString(),
+        })
+        .eq('id', tr.id);
+
+      if (updErr) throw updErr;
+
+      setTradeProofFiles((prev) => ({ ...prev, [tr.id]: null }));
+      setStatusBanner({
+        type: 'success',
+        text: 'Hash / screenshot proof submitted. Waiting for buyer confirmation.',
+      });
+      await loadExchangeData();
+    } catch (err) {
+      setStatusBanner({
+        type: 'error',
+        text: err?.message || 'Failed to submit proof.',
+      });
+    } finally {
+      setSubmittingTradeAction(null);
+    }
+  }
+
+  async function handleBuyerConfirmTrade(tr) {
+    if (!session?.user?.id) return;
+    setSubmittingTradeAction(tr.id);
+    setStatusBanner(null);
+
+    try {
+      const { error } = await supabase
+        .from('trades')
+        .update({
+          buyer_confirmed: true,
+          status: 'COMPLETED',
+          updated_at: new Date().toISOString(),
+        })
+        .eq('id', tr.id);
+
+      if (error) throw error;
+
+      setStatusBanner({
+        type: 'success',
+        text: 'Trade confirmed and marked COMPLETED.',
+      });
+      await loadExchangeData();
+    } catch (err) {
+      setStatusBanner({
+        type: 'error',
+        text: err?.message || 'Failed to confirm trade.',
+      });
+    } finally {
+      setSubmittingTradeAction(null);
+    }
+  }
+
+  async function handleRaiseDispute(tr) {
+    if (!session?.user?.id) return;
+    const reason = (disputeReasonInputs[tr.id] || '').trim();
+    if (!reason) {
+      setStatusBanner({
+        type: 'error',
+        text: 'Please enter the reason for raising a dispute.',
+      });
+      return;
+    }
+
+    setSubmittingTradeAction(tr.id);
+    setStatusBanner(null);
+
+    try {
+      const { error } = await supabase
+        .from('trades')
+        .update({
+          status: 'DISPUTED',
+          dispute_reason: reason,
+          updated_at: new Date().toISOString(),
+        })
+        .eq('id', tr.id);
+
+      if (error) throw error;
+
+      setDisputeBoxOpen((prev) => ({ ...prev, [tr.id]: false }));
+      setStatusBanner({
+        type: 'success',
+        text: 'Dispute raised. Admin can now review this trade in the Admin tab.',
+      });
+      await loadExchangeData();
+    } catch (err) {
+      setStatusBanner({
+        type: 'error',
+        text: err?.message || 'Failed to raise dispute.',
+      });
+    } finally {
+      setSubmittingTradeAction(null);
+    }
+  }
+
+  async function handleAdminResolveTrade(tradeId, nextStatus) {
+    if (!isAdmin) return;
+    setUpdatingAdmin(true);
+    setStatusBanner(null);
+
+    try {
+      const { error } = await supabase
+        .from('trades')
+        .update({
+          status: nextStatus,
+          buyer_confirmed: nextStatus === 'COMPLETED' ? true : false,
+          updated_at: new Date().toISOString(),
+        })
+        .eq('id', tradeId);
+
+      if (error) throw error;
+
+      setStatusBanner({
+        type: 'success',
+        text: `Trade updated to ${nextStatus}.`,
+      });
+      await loadExchangeData();
+    } catch (err) {
+      setStatusBanner({
+        type: 'error',
+        text: err?.message || 'Failed to update trade status.',
+      });
+    } finally {
+      setUpdatingAdmin(false);
     }
   }
 
@@ -538,6 +754,7 @@ export default function App() {
             .update({
               available_balance: updatedBal,
               balance: updatedBal,
+              usdt_balance: updatedBal,
             })
             .eq('id', dep.user_id);
         } else {
@@ -547,6 +764,7 @@ export default function App() {
               email: dep.user_email || '',
               available_balance: updatedBal,
               balance: updatedBal,
+              usdt_balance: updatedBal,
             },
           ]);
         }
@@ -587,6 +805,7 @@ export default function App() {
         .update({
           available_balance: rawVal,
           balance: rawVal,
+          usdt_balance: rawVal,
         })
         .eq('id', userId);
 
@@ -611,6 +830,9 @@ export default function App() {
   const visibleOpenOrders = orders.filter(
     (ord) => String(ord.status || 'OPEN').toUpperCase() === 'OPEN' && getOrderQty(ord) > 0
   );
+
+  const matchedTradeItems = trades.filter((t) => t._recordType === 'MATCHED_TRADE');
+  const orderListingItems = trades.filter((t) => t._recordType === 'ORDER_LISTING');
 
   return (
     <div style={styles.page}>
@@ -1002,10 +1224,10 @@ export default function App() {
         {activeTab === 'active_trades' && (
           <section style={styles.sectionStack}>
             <div style={styles.card}>
-              <div style={styles.kicker}>TRADE ACTIVITY</div>
+              <div style={styles.kicker}>TRADE ACTIVITY & SETTLEMENT</div>
               <h2 style={styles.sectionTitle}>Active trades</h2>
               <p style={styles.mutedText}>
-                Track your orders, wallet addresses, and transaction references.
+                Submit Tx Hash & screenshot proof, confirm receipt, or raise a dispute.
               </p>
             </div>
 
@@ -1017,61 +1239,224 @@ export default function App() {
               <div style={styles.card}>
                 <p style={styles.mutedText}>Loading trades...</p>
               </div>
-            ) : trades.length === 0 ? (
+            ) : matchedTradeItems.length === 0 && orderListingItems.length === 0 ? (
               <div style={styles.card}>
                 <p style={styles.mutedText}>No trades found for your account yet.</p>
               </div>
             ) : (
-              trades.map((tr) => {
-                const walletAddr = tr.receiving_wallet || DEPOSIT_ADDRESS;
-                const qtyVal = getOrderQty(tr);
-                return (
-                  <div key={tr.id} style={styles.card}>
-                    <div style={styles.cardHeaderRow}>
-                      <div>
-                        <div style={styles.kicker}>
-                          {String(tr.type || tr.side || 'ORDER').toUpperCase()}
+              <>
+                {matchedTradeItems.map((tr) => {
+                  const isBuyer = tr.buyer_id === session.user.id;
+                  const isSeller = tr.seller_id === session.user.id;
+                  const isDisputed = String(tr.status).toUpperCase() === 'DISPUTED';
+                  const isCompleted =
+                    String(tr.status).toUpperCase() === 'COMPLETED' || Boolean(tr.buyer_confirmed);
+
+                  return (
+                    <div key={`trade_${tr.id}`} style={styles.takeOrderCard}>
+                      <div style={styles.cardHeaderRow}>
+                        <div>
+                          <div style={styles.kicker}>
+                            MATCHED TRADE · {isBuyer ? 'YOU ARE BUYER' : isSeller ? 'YOU ARE SELLER' : 'PARTICIPANT'}
+                          </div>
+                          <h3 style={styles.cardTitle}>
+                            {tr.pair || selectedPair} · {Number(tr.quantity || 0)} coins
+                          </h3>
                         </div>
-                        <h3 style={styles.cardTitle}>{tr.pair || selectedPair}</h3>
+                        <span
+                          style={{
+                            ...styles.statusPill,
+                            ...(isDisputed ? styles.disputeBadge : {}),
+                          }}
+                        >
+                          {tr.status || 'AWAITING_PAYMENT'}
+                        </span>
                       </div>
-                      <span style={styles.statusPill}>{tr.status || 'OPEN'}</span>
-                    </div>
 
-                    <div style={styles.twoCol}>
+                      <div style={styles.twoCol}>
+                        <div>
+                          <div style={styles.kicker}>TRADE QUANTITY</div>
+                          <strong>{Number(tr.quantity || 0)}</strong>
+                        </div>
+                        <div>
+                          <div style={styles.kicker}>TRADE AMOUNT</div>
+                          <strong>{Number(tr.total_usdt || 0).toFixed(4)} USDT</strong>
+                        </div>
+                      </div>
+
                       <div>
-                        <div style={styles.kicker}>TRADE AMOUNT</div>
-                        <strong>{Number(tr.total_usdt || 0).toFixed(2)} USDT</strong>
+                        <div style={styles.kicker}>SUBMITTED TX HASH / REFERENCE</div>
+                        <div style={styles.monoBox}>{tr.tx_hash || '— Not submitted yet —'}</div>
                       </div>
-                      <div>
-                        <div style={styles.kicker}>REMAINING QUANTITY</div>
-                        <strong>{qtyVal.toFixed(4)}</strong>
+
+                      {tr.proof_url && (
+                        <div>
+                          <div style={styles.kicker}>SCREENSHOT / RECEIPT PROOF</div>
+                          <a
+                            href={tr.proof_url}
+                            target="_blank"
+                            rel="noreferrer"
+                            style={{ color: '#5eead4', fontSize: '13px', fontWeight: 600 }}
+                          >
+                            View uploaded screenshot proof →
+                          </a>
+                        </div>
+                      )}
+
+                      {tr.dispute_reason && (
+                        <div style={styles.bannerError}>
+                          Dispute reason: {tr.dispute_reason}
+                        </div>
+                      )}
+
+                      {/* Seller Hash & Screenshot Submission Form */}
+                      {!isCompleted && !isDisputed && (
+                        <div style={styles.formStack}>
+                          <label style={styles.fieldGroup}>
+                            <span style={styles.fieldLabel}>Transaction Hash / Reference</span>
+                            <input
+                              type="text"
+                              placeholder="Paste Tx Hash or transfer reference"
+                              value={tradeHashInputs[tr.id] ?? tr.tx_hash ?? ''}
+                              onChange={(e) =>
+                                setTradeHashInputs((prev) => ({
+                                  ...prev,
+                                  [tr.id]: e.target.value,
+                                }))
+                              }
+                              style={styles.input}
+                            />
+                          </label>
+
+                          <label style={styles.fieldGroup}>
+                            <span style={styles.fieldLabel}>Upload Transfer Screenshot</span>
+                            <input
+                              type="file"
+                              accept="image/*"
+                              onChange={(e) =>
+                                setTradeProofFiles((prev) => ({
+                                  ...prev,
+                                  [tr.id]: e.target.files?.[0] || null,
+                                }))
+                              }
+                              style={styles.input}
+                            />
+                          </label>
+
+                          <div style={styles.orderActions}>
+                            <button
+                              type="button"
+                              disabled={submittingTradeAction === tr.id}
+                              onClick={() => handleSubmitTradeProof(tr)}
+                              style={styles.takeBtn}
+                            >
+                              {submittingTradeAction === tr.id
+                                ? 'Saving...'
+                                : 'Submit Hash & Screenshot'}
+                            </button>
+
+                            <button
+                              type="button"
+                              disabled={submittingTradeAction === tr.id}
+                              onClick={() => handleBuyerConfirmTrade(tr)}
+                              style={styles.approveBtn}
+                            >
+                              Confirm & Complete Trade
+                            </button>
+
+                            <button
+                              type="button"
+                              onClick={() =>
+                                setDisputeBoxOpen((prev) => ({
+                                  ...prev,
+                                  [tr.id]: !prev[tr.id],
+                                }))
+                              }
+                              style={styles.rejectBtn}
+                            >
+                              Raise Dispute
+                            </button>
+                          </div>
+                        </div>
+                      )}
+
+                      {disputeBoxOpen[tr.id] && !isCompleted && (
+                        <div style={styles.formStack}>
+                          <label style={styles.fieldGroup}>
+                            <span style={styles.fieldLabel}>Dispute Reason</span>
+                            <input
+                              type="text"
+                              placeholder="Describe issue (e.g., coins not received or wrong amount)"
+                              value={disputeReasonInputs[tr.id] || ''}
+                              onChange={(e) =>
+                                setDisputeReasonInputs((prev) => ({
+                                  ...prev,
+                                  [tr.id]: e.target.value,
+                                }))
+                              }
+                              style={styles.input}
+                            />
+                          </label>
+                          <button
+                            type="button"
+                            disabled={submittingTradeAction === tr.id}
+                            onClick={() => handleRaiseDispute(tr)}
+                            style={styles.rejectBtn}
+                          >
+                            Submit Dispute
+                          </button>
+                        </div>
+                      )}
+                    </div>
+                  );
+                })}
+
+                {orderListingItems.map((ord) => {
+                  const walletAddr = ord.receiving_wallet || DEPOSIT_ADDRESS;
+                  const qtyVal = getOrderQty(ord);
+                  return (
+                    <div key={`ord_${ord.id}`} style={styles.card}>
+                      <div style={styles.cardHeaderRow}>
+                        <div>
+                          <div style={styles.kicker}>
+                            ORDER LISTING · {String(ord.type || ord.side || 'ORDER').toUpperCase()}
+                          </div>
+                          <h3 style={styles.cardTitle}>{ord.pair || selectedPair}</h3>
+                        </div>
+                        <span style={styles.statusPill}>{ord.status || 'OPEN'}</span>
+                      </div>
+
+                      <div style={styles.twoCol}>
+                        <div>
+                          <div style={styles.kicker}>TRADE AMOUNT</div>
+                          <strong>{Number(ord.total_usdt || 0).toFixed(2)} USDT</strong>
+                        </div>
+                        <div>
+                          <div style={styles.kicker}>REMAINING QUANTITY</div>
+                          <strong>{qtyVal.toFixed(4)}</strong>
+                        </div>
+                      </div>
+
+                      <div style={styles.fieldGroup}>
+                        <div style={styles.kicker}>RECEIVING WALLET</div>
+                        <div style={styles.monoBox}>{walletAddr}</div>
+                      </div>
+
+                      <div style={styles.addressCard}>
+                        <div style={styles.kicker}>BEP20 WALLET ADDRESS</div>
+                        <div style={styles.monoText}>{DEPOSIT_ADDRESS}</div>
+                        <button
+                          type="button"
+                          onClick={() => handleCopyAddress(DEPOSIT_ADDRESS)}
+                          style={styles.secondaryBtn}
+                        >
+                          Copy address
+                        </button>
                       </div>
                     </div>
-
-                    <div style={styles.fieldGroup}>
-                      <div style={styles.kicker}>RECEIVING WALLET</div>
-                      <div style={styles.monoBox}>{walletAddr}</div>
-                    </div>
-
-                    <div style={styles.fieldGroup}>
-                      <div style={styles.kicker}>TRANSACTION REFERENCE</div>
-                      <div style={styles.monoBox}>{tr.tx_reference || '—'}</div>
-                    </div>
-
-                    <div style={styles.addressCard}>
-                      <div style={styles.kicker}>BEP20 WALLET ADDRESS</div>
-                      <div style={styles.monoText}>{DEPOSIT_ADDRESS}</div>
-                      <button
-                        type="button"
-                        onClick={() => handleCopyAddress(DEPOSIT_ADDRESS)}
-                        style={styles.secondaryBtn}
-                      >
-                        Copy address
-                      </button>
-                    </div>
-                  </div>
-                );
-              })
+                  );
+                })}
+              </>
             )}
           </section>
         )}
@@ -1164,8 +1549,64 @@ export default function App() {
               <div style={styles.kicker}>ADMIN CONTROL PANEL</div>
               <h2 style={styles.sectionTitle}>Admin Dashboard</h2>
               <p style={styles.mutedText}>
-                Review deposit proofs, approve or reject deposits, and update user USDT balances.
+                Review deposits, resolve trade disputes, and update user USDT balances.
               </p>
+            </div>
+
+            <div style={styles.card}>
+              <div style={styles.kicker}>TRADES & DISPUTES</div>
+              <h3 style={styles.cardTitle}>Matched Trades ({allTradesAdmin.length})</h3>
+              {allTradesAdmin.length === 0 ? (
+                <p style={styles.mutedText}>No matched trades yet.</p>
+              ) : (
+                <div style={styles.listStack}>
+                  {allTradesAdmin.map((tItem) => (
+                    <div key={tItem.id} style={styles.adminItemCard}>
+                      <div>
+                        <strong>
+                          {tItem.pair} · {Number(tItem.quantity || 0)} coins ({tItem.status})
+                        </strong>
+                        <div style={styles.mutedText}>
+                          Hash: {tItem.tx_hash || '—'} · Total: {Number(tItem.total_usdt || 0).toFixed(2)} USDT
+                        </div>
+                        {tItem.dispute_reason && (
+                          <div style={{ color: '#fda4af', fontSize: '12px' }}>
+                            Dispute: {tItem.dispute_reason}
+                          </div>
+                        )}
+                        {tItem.proof_url && (
+                          <a
+                            href={tItem.proof_url}
+                            target="_blank"
+                            rel="noreferrer"
+                            style={{ color: '#5eead4', fontSize: '12px' }}
+                          >
+                            Open screenshot proof
+                          </a>
+                        )}
+                      </div>
+                      <div style={styles.orderActions}>
+                        <button
+                          type="button"
+                          disabled={updatingAdmin}
+                          onClick={() => handleAdminResolveTrade(tItem.id, 'COMPLETED')}
+                          style={styles.approveBtn}
+                        >
+                          Complete
+                        </button>
+                        <button
+                          type="button"
+                          disabled={updatingAdmin}
+                          onClick={() => handleAdminResolveTrade(tItem.id, 'CANCELLED')}
+                          style={styles.rejectBtn}
+                        >
+                          Cancel
+                        </button>
+                      </div>
+                    </div>
+                  ))}
+                </div>
+              )}
             </div>
 
             <div style={styles.card}>
@@ -1642,6 +2083,7 @@ const styles = {
     backgroundColor: '#09121a',
     border: '1px solid #182a38',
     wordBreak: 'break-all',
+    marginTop: '4px',
   },
   badge: {
     padding: '4px 10px',
@@ -1658,6 +2100,10 @@ const styles = {
     color: '#34d399',
     fontSize: '12px',
     fontWeight: 700,
+  },
+  disputeBadge: {
+    backgroundColor: '#3b151a',
+    color: '#fda4af',
   },
   emptyState: {
     padding: '28px 16px',
@@ -1701,6 +2147,7 @@ const styles = {
   },
   orderActions: {
     display: 'flex',
+    flexWrap: 'wrap',
     alignItems: 'center',
     gap: '8px',
   },
@@ -1727,3 +2174,4 @@ const styles = {
     border: '1px solid #6b222c',
   },
 };
+ 
