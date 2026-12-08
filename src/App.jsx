@@ -412,7 +412,6 @@ export default function App() {
   async function finalizeTradeSettlement(tr, mode = 'CONFIRMED') {
     const tradeAmt = Number(tr?.total_usdt || 0) || 0;
     const sellerId = tr?.seller_id || null;
-    const buyerId = tr?.buyer_id || null;
     const sideLower = String(tr?.side || '').toLowerCase();
 
     await updateWithFallback('trades', 'id', tr.id, {
@@ -421,11 +420,8 @@ export default function App() {
       updated_at: new Date().toISOString(),
     });
 
-    // If seller sold coins for USDT and buyer confirmed/auto-confirmed, credit seller USDT balance
     if (sideLower === 'sell' && sellerId && tradeAmt > 0) {
       await addDepositToAppUser(sellerId, null, 'Seller', tradeAmt);
-    } else if (sideLower === 'buy' && buyerId && !buyerId) {
-      // No-op placeholder
     }
   }
 
@@ -1151,14 +1147,17 @@ export default function App() {
       const nextQty = isFullFill ? 0 : remainingQty;
       const nextTotalUsdt = Number((nextQty * priceVal).toFixed(4));
 
+      const creatorId =
+        selectedOrderToTake.creator_id ||
+        selectedOrderToTake.user_id ||
+        selectedOrderToTake.buyer_id ||
+        selectedOrderToTake.seller_id ||
+        null;
+
       const nextBuyerId =
-        orderSideVal === 'buy'
-          ? selectedOrderToTake.buyer_id || selectedOrderToTake.user_id || null
-          : session.user.id;
+        orderSideVal === 'buy' ? creatorId : session.user.id;
       const nextSellerId =
-        orderSideVal === 'sell'
-          ? selectedOrderToTake.seller_id || selectedOrderToTake.user_id || null
-          : session.user.id;
+        orderSideVal === 'sell' ? creatorId : session.user.id;
 
       const { error: updateOrderError } = await supabase
         .from('orders')
@@ -1221,6 +1220,8 @@ export default function App() {
 
   async function handleSellerTransferredProof(tr) {
     if (!session?.user?.id || !isKycApproved) return;
+    if (tr.seller_id !== session.user.id) return;
+
     const hashVal = (tradeHashInputs[tr.id] || '').trim();
     const fileVal = tradeProofFiles[tr.id] || null;
 
@@ -1241,19 +1242,14 @@ export default function App() {
       const uploadedUrl = await uploadProofWithFallback(fileVal, path);
 
       const sentAtIso = new Date().toISOString();
-      const { error: updErr } = await supabase
-        .from('trades')
-        .update({
-          tx_hash: hashVal,
-          proof_url: uploadedUrl,
-          seller_sent: true,
-          seller_sent_at: sentAtIso,
-          status: 'SENT_AWAITING_BUYER',
-          updated_at: sentAtIso,
-        })
-        .eq('id', tr.id);
-
-      if (updErr) throw updErr;
+      await updateWithFallback('trades', 'id', tr.id, {
+        tx_hash: hashVal,
+        proof_url: uploadedUrl,
+        seller_sent: true,
+        seller_sent_at: sentAtIso,
+        status: 'SENT_AWAITING_BUYER',
+        updated_at: sentAtIso,
+      });
 
       setTradeProofFiles((prev) => ({ ...prev, [tr.id]: null }));
       setStatusBanner({
@@ -1273,6 +1269,14 @@ export default function App() {
 
   async function handleBuyerConfirmTrade(tr) {
     if (!session?.user?.id || !isKycApproved) return;
+    if (tr.buyer_id !== session.user.id) {
+      setStatusBanner({
+        type: 'error',
+        text: 'Only the Buyer can confirm and complete this trade.',
+      });
+      return;
+    }
+
     setSubmittingTradeAction(tr.id);
     setStatusBanner(null);
 
@@ -1308,16 +1312,11 @@ export default function App() {
     setStatusBanner(null);
 
     try {
-      const { error } = await supabase
-        .from('trades')
-        .update({
-          status: 'DISPUTED',
-          dispute_reason: reason,
-          updated_at: new Date().toISOString(),
-        })
-        .eq('id', tr.id);
-
-      if (error) throw error;
+      await updateWithFallback('trades', 'id', tr.id, {
+        status: 'DISPUTED',
+        dispute_reason: reason,
+        updated_at: new Date().toISOString(),
+      });
 
       setDisputeBoxOpen((prev) => ({ ...prev, [tr.id]: false }));
       setStatusBanner({
@@ -1344,15 +1343,11 @@ export default function App() {
       if (nextStatus === 'COMPLETED') {
         await finalizeTradeSettlement(tradeRow, 'CONFIRMED');
       } else {
-        const { error } = await supabase
-          .from('trades')
-          .update({
-            status: nextStatus,
-            buyer_confirmed: false,
-            updated_at: new Date().toISOString(),
-          })
-          .eq('id', tradeRow.id);
-        if (error) throw error;
+        await updateWithFallback('trades', 'id', tradeRow.id, {
+          status: nextStatus,
+          buyer_confirmed: false,
+          updated_at: new Date().toISOString(),
+        });
       }
 
       setStatusBanner({
@@ -1467,14 +1462,9 @@ export default function App() {
     setStatusBanner(null);
 
     try {
-      const { data: updatedDepRow, error: depErr } = await supabase
-        .from('deposits')
-        .update({ status: normalizedNext })
-        .eq('id', dep.id)
-        .select()
-        .maybeSingle();
-
-      if (depErr) throw depErr;
+      const updatedDepRow = await updateWithFallback('deposits', 'id', dep.id, {
+        status: normalizedNext,
+      });
 
       if (!updatedDepRow) {
         throw new Error(
@@ -2313,8 +2303,8 @@ export default function App() {
             ) : (
               <>
                 {matchedTradeItems.map((tr) => {
-                  const isBuyer = tr.buyer_id === session.user.id;
-                  const isSeller = tr.seller_id === session.user.id;
+                  const isBuyer = Boolean(tr.buyer_id && tr.buyer_id === session.user.id);
+                  const isSeller = Boolean(tr.seller_id && tr.seller_id === session.user.id);
                   const stUpper = String(tr.status || 'AWAITING_PAYMENT').toUpperCase();
                   const isDisputed = stUpper === 'DISPUTED';
                   const isCompleted =
@@ -2332,7 +2322,7 @@ export default function App() {
                         <div>
                           <div style={styles.kicker}>
                             MATCHED TRADE ·{' '}
-                            {isBuyer ? 'YOU ARE BUYER' : isSeller ? 'YOU ARE SELLER' : 'PARTICIPANT'}
+                            {isSeller ? 'YOU ARE SELLER' : isBuyer ? 'YOU ARE BUYER' : 'PARTICIPANT'}
                           </div>
                           <h3 style={styles.cardTitle}>
                             {tr.pair || selectedPair} · {Number(tr.quantity || 0)} coins
@@ -2397,7 +2387,6 @@ export default function App() {
                         </div>
                       )}
 
-                      {/* SELLER CONTROLS: Only Hash + Screenshot + Transferred button (NO Confirm & Complete Trade button) */}
                       {!isCompleted && !isDisputed && isSeller && (
                         <div style={styles.formStack}>
                           <label style={styles.fieldGroup}>
@@ -2459,8 +2448,7 @@ export default function App() {
                         </div>
                       )}
 
-                      {/* BUYER CONTROLS: View seller screenshot & Confirm & Complete Trade / Raise Dispute (NO upload/hash input) */}
-                      {!isCompleted && !isDisputed && isBuyer && (
+                      {!isCompleted && !isDisputed && !isSeller && isBuyer && (
                         <div style={styles.orderActions}>
                           <button
                             type="button"
