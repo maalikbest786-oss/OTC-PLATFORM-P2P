@@ -5,6 +5,7 @@ const SUPABASE_URL = 'https://wobyttuvrgrzjyakvhkk.supabase.co';
 const SUPABASE_PUBLISHABLE_KEY = 'sb_publishable_XM7hPwvPrridh6zqFORX0g_pq0CM6U7';
 const STORAGE_BUCKET = 'deposit-proofs';
 const DEPOSIT_ADDRESS = '0xD54f0CA87eCf1bd87aF4A26551dd88fB1c130f7D';
+const ADMIN_EMAIL = 'wellwisher1413@gmail.com';
 
 const supabase = createClient(SUPABASE_URL, SUPABASE_PUBLISHABLE_KEY);
 
@@ -19,8 +20,16 @@ const INITIAL_PAIRS = [
 const FEE_RATE_SPLIT = 0.5;
 const DEFAULT_FEE_USDT = 1.0;
 
+function getOrderQty(ord) {
+  return Number(ord?.coin_quantity ?? ord?.coin_amount ?? 0) || 0;
+}
+
+function getOrderPrice(ord) {
+  return Number(ord?.price_per_coin ?? ord?.price ?? 0) || 0;
+}
+
 export default function App() {
-  const [activeTab, setActiveTab] = useState('order_book'); // 'order_book' | 'active_trades' | 'deposits'
+  const [activeTab, setActiveTab] = useState('order_book'); // 'order_book' | 'active_trades' | 'deposits' | 'admin'
   const [selectedPair, setSelectedPair] = useState(INITIAL_PAIRS[0]);
   const [orderSide, setOrderSide] = useState('buy'); // 'buy' | 'sell'
   const [session, setSession] = useState(null);
@@ -31,6 +40,8 @@ export default function App() {
   const [availableBalance, setAvailableBalance] = useState(0);
   const [orders, setOrders] = useState([]);
   const [trades, setTrades] = useState([]);
+  const [pendingDeposits, setPendingDeposits] = useState([]);
+  const [usersList, setUsersList] = useState([]);
   const [loadingData, setLoadingData] = useState(true);
   const [statusBanner, setStatusBanner] = useState(null);
 
@@ -40,11 +51,24 @@ export default function App() {
   const [receivingWallet, setReceivingWallet] = useState('');
   const [submittingOrder, setSubmittingOrder] = useState(false);
 
+  // Take / Partial Fill order modal state
+  const [selectedOrderToTake, setSelectedOrderToTake] = useState(null);
+  const [takeQuantity, setTakeQuantity] = useState('');
+  const [takingOrder, setTakingOrder] = useState(false);
+
   // Deposit form state
   const [depositAmount, setDepositAmount] = useState('');
   const [txReference, setTxReference] = useState('');
   const [receiptFile, setReceiptFile] = useState(null);
   const [submittingDeposit, setSubmittingDeposit] = useState(false);
+
+  // Admin balance edit state
+  const [balanceInputs, setBalanceInputs] = useState({});
+  const [updatingAdmin, setUpdatingAdmin] = useState(false);
+
+  const isAdmin =
+    Boolean(session?.user?.email) &&
+    session.user.email.trim().toLowerCase() === ADMIN_EMAIL.toLowerCase();
 
   const tradeTotal = useMemo(() => {
     const price = parseFloat(pricePerCoin) || 0;
@@ -55,6 +79,12 @@ export default function App() {
   const sideFee = useMemo(() => {
     return DEFAULT_FEE_USDT * FEE_RATE_SPLIT;
   }, []);
+
+  const takeOrderTotalUsdt = useMemo(() => {
+    if (!selectedOrderToTake) return 0;
+    const qty = parseFloat(takeQuantity) || 0;
+    return qty * getOrderPrice(selectedOrderToTake);
+  }, [selectedOrderToTake, takeQuantity]);
 
   useEffect(() => {
     let mounted = true;
@@ -79,7 +109,7 @@ export default function App() {
 
   useEffect(() => {
     loadExchangeData();
-  }, [session?.user?.id, selectedPair]);
+  }, [session?.user?.id, session?.user?.email, selectedPair]);
 
   async function loadExchangeData() {
     setLoadingData(true);
@@ -119,7 +149,9 @@ export default function App() {
         const { data: userTrades } = await supabase
           .from('orders')
           .select('*')
-          .or(`user_id.eq.${session.user.id},creator_id.eq.${session.user.id},buyer_id.eq.${session.user.id}`)
+          .or(
+            `user_id.eq.${session.user.id},creator_id.eq.${session.user.id},buyer_id.eq.${session.user.id},seller_id.eq.${session.user.id}`
+          )
           .order('created_at', { ascending: false });
 
         if (Array.isArray(userTrades)) {
@@ -127,9 +159,44 @@ export default function App() {
         } else {
           setTrades([]);
         }
+
+        if (
+          session?.user?.email &&
+          session.user.email.trim().toLowerCase() === ADMIN_EMAIL.toLowerCase()
+        ) {
+          const { data: depRows } = await supabase
+            .from('deposits')
+            .select('*')
+            .order('created_at', { ascending: false });
+
+          setPendingDeposits(Array.isArray(depRows) ? depRows : []);
+
+          const { data: appUsersRows } = await supabase
+            .from('app_users')
+            .select('*')
+            .order('created_at', { ascending: false });
+
+          if (Array.isArray(appUsersRows)) {
+            setUsersList(appUsersRows);
+            const nextMap = {};
+            appUsersRows.forEach((u) => {
+              nextMap[u.id] = String(
+                u.available_balance ?? u.balance ?? u.usdt_balance ?? 0
+              );
+            });
+            setBalanceInputs(nextMap);
+          } else {
+            setUsersList([]);
+          }
+        } else {
+          setPendingDeposits([]);
+          setUsersList([]);
+        }
       } else {
         setAvailableBalance(0);
         setTrades([]);
+        setPendingDeposits([]);
+        setUsersList([]);
       }
     } catch (err) {
       setStatusBanner({
@@ -162,6 +229,9 @@ export default function App() {
 
   async function handleSignOut() {
     await supabase.auth.signOut();
+    if (activeTab === 'admin') {
+      setActiveTab('order_book');
+    }
     setStatusBanner(null);
   }
 
@@ -200,6 +270,10 @@ export default function App() {
           user_id: session.user.id,
           creator_id: session.user.id,
           creator_name: session.user.email || '',
+          buyer_id: orderSide === 'buy' ? session.user.id : null,
+          buyer_name: orderSide === 'buy' ? session.user.email || '' : null,
+          seller_id: orderSide === 'sell' ? session.user.id : null,
+          seller_name: orderSide === 'sell' ? session.user.email || '' : null,
           type: orderSide,
           side: orderSide,
           pair: selectedPair,
@@ -207,6 +281,7 @@ export default function App() {
           price: price,
           coin_quantity: qty,
           coin_amount: qty,
+          filled_quantity: 0,
           total_usdt: computedTotal,
           receiving_wallet: receivingWallet.trim(),
           status: 'OPEN',
@@ -230,6 +305,111 @@ export default function App() {
       });
     } finally {
       setSubmittingOrder(false);
+    }
+  }
+
+  function openTakeOrderModal(ord) {
+    const maxQty = getOrderQty(ord);
+    setSelectedOrderToTake(ord);
+    setTakeQuantity(maxQty > 0 ? String(maxQty) : '');
+    setStatusBanner(null);
+  }
+
+  async function handleConfirmTakeOrder(e) {
+    e.preventDefault();
+    if (!selectedOrderToTake) return;
+
+    if (!session?.user?.id) {
+      setStatusBanner({
+        type: 'error',
+        text: 'Please sign in first to take an order.',
+      });
+      return;
+    }
+
+    const availableQty = getOrderQty(selectedOrderToTake);
+    const priceVal = getOrderPrice(selectedOrderToTake);
+    const requestedQty = parseFloat(takeQuantity);
+
+    if (!requestedQty || requestedQty <= 0 || requestedQty > availableQty) {
+      setStatusBanner({
+        type: 'error',
+        text: `Enter a valid quantity between 0 and ${availableQty}.`,
+      });
+      return;
+    }
+
+    setTakingOrder(true);
+    setStatusBanner(null);
+
+    try {
+      const remainingQty = Number((availableQty - requestedQty).toFixed(6));
+      const isFullFill = remainingQty <= 0.000001;
+      const nextStatus = isFullFill ? 'FILLED' : 'OPEN';
+      const nextQty = isFullFill ? 0 : remainingQty;
+      const nextTotalUsdt = Number((nextQty * priceVal).toFixed(4));
+      const takenUsdt = Number((requestedQty * priceVal).toFixed(4));
+      const orderSideVal = String(
+        selectedOrderToTake.type || selectedOrderToTake.side || 'buy'
+      ).toLowerCase();
+
+      const nextBuyerId =
+        orderSideVal === 'buy'
+          ? selectedOrderToTake.buyer_id || selectedOrderToTake.user_id || null
+          : session.user.id;
+      const nextSellerId =
+        orderSideVal === 'sell'
+          ? selectedOrderToTake.seller_id || selectedOrderToTake.user_id || null
+          : session.user.id;
+
+      const { error: updateOrderError } = await supabase
+        .from('orders')
+        .update({
+          coin_quantity: nextQty,
+          coin_amount: nextQty,
+          filled_quantity: Number(
+            ((Number(selectedOrderToTake.filled_quantity) || 0) + requestedQty).toFixed(6)
+          ),
+          total_usdt: nextTotalUsdt,
+          status: nextStatus,
+          buyer_id: nextBuyerId,
+          seller_id: nextSellerId,
+        })
+        .eq('id', selectedOrderToTake.id);
+
+      if (updateOrderError) throw updateOrderError;
+
+      // Record matched trade if trades table exists
+      await supabase.from('trades').insert([
+        {
+          order_id: selectedOrderToTake.id,
+          pair: selectedOrderToTake.pair || selectedPair,
+          side: orderSideVal,
+          buyer_id: nextBuyerId,
+          seller_id: nextSellerId,
+          price_per_coin: priceVal,
+          quantity: requestedQty,
+          total_usdt: takenUsdt,
+          status: 'ACTIVE',
+        },
+      ]);
+
+      setSelectedOrderToTake(null);
+      setTakeQuantity('');
+      setStatusBanner({
+        type: 'success',
+        text: isFullFill
+          ? `Full order (${requestedQty}) accepted.`
+          : `Partial quantity (${requestedQty}) accepted. Remaining: ${nextQty}.`,
+      });
+      await loadExchangeData();
+    } catch (err) {
+      setStatusBanner({
+        type: 'error',
+        text: err?.message || 'Failed to accept order quantity.',
+      });
+    } finally {
+      setTakingOrder(false);
     }
   }
 
@@ -325,7 +505,112 @@ export default function App() {
     }
   }
 
+  async function handleAdminDepositAction(dep, nextStatus) {
+    if (!isAdmin) return;
+    setUpdatingAdmin(true);
+    setStatusBanner(null);
+
+    try {
+      const { error: depErr } = await supabase
+        .from('deposits')
+        .update({ status: nextStatus })
+        .eq('id', dep.id);
+
+      if (depErr) throw depErr;
+
+      if (nextStatus === 'APPROVED' && dep.user_id) {
+        const depositAmt = Number(dep.amount_usdt) || 0;
+        const { data: profile } = await supabase
+          .from('app_users')
+          .select('*')
+          .eq('id', dep.user_id)
+          .maybeSingle();
+
+        const currentBal =
+          Number(
+            profile?.available_balance ?? profile?.balance ?? profile?.usdt_balance ?? 0
+          ) || 0;
+        const updatedBal = Number((currentBal + depositAmt).toFixed(4));
+
+        if (profile) {
+          await supabase
+            .from('app_users')
+            .update({
+              available_balance: updatedBal,
+              balance: updatedBal,
+            })
+            .eq('id', dep.user_id);
+        } else {
+          await supabase.from('app_users').insert([
+            {
+              id: dep.user_id,
+              email: dep.user_email || '',
+              available_balance: updatedBal,
+              balance: updatedBal,
+            },
+          ]);
+        }
+      }
+
+      setStatusBanner({
+        type: 'success',
+        text: `Deposit marked as ${nextStatus}.`,
+      });
+      await loadExchangeData();
+    } catch (err) {
+      setStatusBanner({
+        type: 'error',
+        text: err?.message || 'Admin deposit action failed.',
+      });
+    } finally {
+      setUpdatingAdmin(false);
+    }
+  }
+
+  async function handleAdminSaveBalance(userId) {
+    if (!isAdmin) return;
+    const rawVal = parseFloat(balanceInputs[userId]);
+    if (Number.isNaN(rawVal) || rawVal < 0) {
+      setStatusBanner({
+        type: 'error',
+        text: 'Enter a valid non-negative balance.',
+      });
+      return;
+    }
+
+    setUpdatingAdmin(true);
+    setStatusBanner(null);
+
+    try {
+      const { error } = await supabase
+        .from('app_users')
+        .update({
+          available_balance: rawVal,
+          balance: rawVal,
+        })
+        .eq('id', userId);
+
+      if (error) throw error;
+
+      setStatusBanner({
+        type: 'success',
+        text: 'User balance updated.',
+      });
+      await loadExchangeData();
+    } catch (err) {
+      setStatusBanner({
+        type: 'error',
+        text: err?.message || 'Failed to update balance.',
+      });
+    } finally {
+      setUpdatingAdmin(false);
+    }
+  }
+
   const baseCoin = selectedPair.split('/')[0] || 'COIN';
+  const visibleOpenOrders = orders.filter(
+    (ord) => String(ord.status || 'OPEN').toUpperCase() === 'OPEN' && getOrderQty(ord) > 0
+  );
 
   return (
     <div style={styles.page}>
@@ -333,7 +618,9 @@ export default function App() {
         <div style={styles.authBar}>
           {session?.user ? (
             <>
-              <span style={styles.authEmail}>Signed in as {session.user.email}</span>
+              <span style={styles.authEmail}>
+                Signed in as {session.user.email} {isAdmin ? '· ADMIN' : ''}
+              </span>
               <button type="button" onClick={handleSignOut} style={styles.secondaryBtn}>
                 Sign Out
               </button>
@@ -373,7 +660,12 @@ export default function App() {
           </div>
         </header>
 
-        <nav style={styles.tabs}>
+        <nav
+          style={{
+            ...styles.tabs,
+            gridTemplateColumns: isAdmin ? 'repeat(4, 1fr)' : 'repeat(3, 1fr)',
+          }}
+        >
           <button
             type="button"
             onClick={() => setActiveTab('order_book')}
@@ -404,6 +696,18 @@ export default function App() {
           >
             Deposits
           </button>
+          {isAdmin && (
+            <button
+              type="button"
+              onClick={() => setActiveTab('admin')}
+              style={{
+                ...styles.tabBtn,
+                ...(activeTab === 'admin' ? styles.tabActive : {}),
+              }}
+            >
+              Admin
+            </button>
+          )}
         </nav>
 
         {statusBanner && (
@@ -424,11 +728,15 @@ export default function App() {
                 <div>
                   <div style={styles.kicker}>MARKETPLACE</div>
                   <h2 style={styles.sectionTitle}>Find your next trade</h2>
-                  <p style={styles.mutedText}>Browse open orders or post a new listing.</p>
+                  <p style={styles.mutedText}>
+                    Select an order to trade full or partial quantity.
+                  </p>
                 </div>
                 <div style={styles.statBox}>
                   <div style={styles.kicker}>OPEN ORDERS</div>
-                  <div style={styles.statNumber}>{String(orders.length).padStart(2, '0')}</div>
+                  <div style={styles.statNumber}>
+                    {String(visibleOpenOrders.length).padStart(2, '0')}
+                  </div>
                 </div>
               </div>
 
@@ -437,7 +745,10 @@ export default function App() {
                   <button
                     key={pair}
                     type="button"
-                    onClick={() => setSelectedPair(pair)}
+                    onClick={() => {
+                      setSelectedPair(pair);
+                      setSelectedOrderToTake(null);
+                    }}
                     style={{
                       ...styles.pairChip,
                       ...(selectedPair === pair ? styles.pairChipActive : {}),
@@ -448,6 +759,77 @@ export default function App() {
                 ))}
               </div>
             </div>
+
+            {selectedOrderToTake && (
+              <form onSubmit={handleConfirmTakeOrder} style={styles.takeOrderCard}>
+                <div style={styles.cardHeaderRow}>
+                  <div>
+                    <div style={styles.kicker}>PARTIAL OR FULL FILL</div>
+                    <h3 style={styles.cardTitle}>
+                      {String(
+                        selectedOrderToTake.type || selectedOrderToTake.side || 'BUY'
+                      ).toUpperCase()}{' '}
+                      Order · {selectedOrderToTake.pair || selectedPair}
+                    </h3>
+                  </div>
+                  <button
+                    type="button"
+                    onClick={() => setSelectedOrderToTake(null)}
+                    style={styles.secondaryBtn}
+                  >
+                    Cancel
+                  </button>
+                </div>
+
+                <div style={styles.mutedText}>
+                  Available quantity: <strong>{getOrderQty(selectedOrderToTake)}</strong> · Rate:{' '}
+                  <strong>{getOrderPrice(selectedOrderToTake).toFixed(4)} USDT</strong>
+                </div>
+
+                <label style={styles.fieldGroup}>
+                  <span style={styles.fieldLabel}>
+                    Quantity to take (Max: {getOrderQty(selectedOrderToTake)})
+                  </span>
+                  <input
+                    type="number"
+                    step="any"
+                    max={getOrderQty(selectedOrderToTake)}
+                    placeholder="Enter partial or full quantity"
+                    value={takeQuantity}
+                    onChange={(e) => setTakeQuantity(e.target.value)}
+                    style={styles.input}
+                  />
+                </label>
+
+                <div style={styles.pairRow}>
+                  {[0.25, 0.5, 1].map((fraction) => {
+                    const maxQ = getOrderQty(selectedOrderToTake);
+                    const preset = Number((maxQ * fraction).toFixed(4));
+                    return (
+                      <button
+                        key={fraction}
+                        type="button"
+                        onClick={() => setTakeQuantity(String(preset))}
+                        style={styles.pairChip}
+                      >
+                        {fraction === 1 ? 'Full (100%)' : `${fraction * 100}% (${preset})`}
+                      </button>
+                    );
+                  })}
+                </div>
+
+                <div style={styles.summaryBox}>
+                  <div style={styles.summaryRow}>
+                    <span>Selected trade total</span>
+                    <strong>{takeOrderTotalUsdt.toFixed(4)} USDT</strong>
+                  </div>
+                </div>
+
+                <button type="submit" disabled={takingOrder} style={styles.primaryBtn}>
+                  {takingOrder ? 'Processing trade...' : 'Confirm & Take Order →'}
+                </button>
+              </form>
+            )}
 
             <form onSubmit={handlePostOrder} style={styles.card}>
               <div style={styles.cardHeaderRow}>
@@ -563,12 +945,12 @@ export default function App() {
                   <div style={styles.kicker}>LOADED FROM SUPABASE</div>
                   <h3 style={styles.cardTitle}>Open orders ({selectedPair})</h3>
                 </div>
-                <span style={styles.badge}>{orders.length} listed</span>
+                <span style={styles.badge}>{visibleOpenOrders.length} open</span>
               </div>
 
               {loadingData ? (
                 <p style={styles.mutedText}>Loading orders...</p>
-              ) : orders.length === 0 ? (
+              ) : visibleOpenOrders.length === 0 ? (
                 <div style={styles.emptyState}>
                   <div>—</div>
                   <div style={styles.emptyTitle}>No open orders yet</div>
@@ -578,21 +960,36 @@ export default function App() {
                 </div>
               ) : (
                 <div style={styles.listStack}>
-                  {orders.map((ord) => {
+                  {visibleOpenOrders.map((ord) => {
                     const sideLabel = String(ord.type || ord.side || 'buy').toUpperCase();
-                    const priceVal = Number(ord.price_per_coin ?? ord.price ?? 0);
-                    const qtyVal = Number(ord.coin_quantity ?? ord.coin_amount ?? 0);
+                    const priceVal = getOrderPrice(ord);
+                    const qtyVal = getOrderQty(ord);
+                    const isOwnOrder =
+                      session?.user?.id &&
+                      (ord.user_id === session.user.id || ord.creator_id === session.user.id);
+
                     return (
-                      <div key={ord.id} style={styles.listItem}>
+                      <div key={ord.id} style={styles.orderRowCard}>
                         <div>
                           <strong>
                             {sideLabel} · {ord.pair || selectedPair}
                           </strong>
                           <div style={styles.mutedText}>
-                            Price: {priceVal.toFixed(4)} USDT · Qty: {qtyVal}
+                            Price: {priceVal.toFixed(4)} USDT · Available Qty: <strong>{qtyVal}</strong>
                           </div>
                         </div>
-                        <span style={styles.statusPill}>{ord.status || 'OPEN'}</span>
+                        <div style={styles.orderActions}>
+                          <span style={styles.statusPill}>{ord.status || 'OPEN'}</span>
+                          {!isOwnOrder && (
+                            <button
+                              type="button"
+                              onClick={() => openTakeOrderModal(ord)}
+                              style={styles.takeBtn}
+                            >
+                              {sideLabel === 'BUY' ? 'Sell / Take' : 'Buy / Take'}
+                            </button>
+                          )}
+                        </div>
                       </div>
                     );
                   })}
@@ -627,7 +1024,7 @@ export default function App() {
             ) : (
               trades.map((tr) => {
                 const walletAddr = tr.receiving_wallet || DEPOSIT_ADDRESS;
-                const qtyVal = Number(tr.coin_quantity ?? tr.coin_amount ?? 0);
+                const qtyVal = getOrderQty(tr);
                 return (
                   <div key={tr.id} style={styles.card}>
                     <div style={styles.cardHeaderRow}>
@@ -646,7 +1043,7 @@ export default function App() {
                         <strong>{Number(tr.total_usdt || 0).toFixed(2)} USDT</strong>
                       </div>
                       <div>
-                        <div style={styles.kicker}>COIN QUANTITY</div>
+                        <div style={styles.kicker}>REMAINING QUANTITY</div>
                         <strong>{qtyVal.toFixed(4)}</strong>
                       </div>
                     </div>
@@ -760,6 +1157,113 @@ export default function App() {
             </div>
           </section>
         )}
+
+        {activeTab === 'admin' && isAdmin && (
+          <section style={styles.sectionStack}>
+            <div style={styles.card}>
+              <div style={styles.kicker}>ADMIN CONTROL PANEL</div>
+              <h2 style={styles.sectionTitle}>Admin Dashboard</h2>
+              <p style={styles.mutedText}>
+                Review deposit proofs, approve or reject deposits, and update user USDT balances.
+              </p>
+            </div>
+
+            <div style={styles.card}>
+              <div style={styles.kicker}>DEPOSIT REQUESTS</div>
+              <h3 style={styles.cardTitle}>Deposits ({pendingDeposits.length})</h3>
+              {pendingDeposits.length === 0 ? (
+                <p style={styles.mutedText}>No deposit records found.</p>
+              ) : (
+                <div style={styles.listStack}>
+                  {pendingDeposits.map((dep) => (
+                    <div key={dep.id} style={styles.adminItemCard}>
+                      <div>
+                        <strong>
+                          {Number(dep.amount_usdt || 0).toFixed(2)} USDT · {dep.status || 'PENDING'}
+                        </strong>
+                        <div style={styles.mutedText}>
+                          User: {dep.user_email || dep.user_id || '—'} · Ref: {dep.tx_reference || '—'}
+                        </div>
+                        {dep.proof_url && (
+                          <div style={styles.helperText}>
+                            Proof:{' '}
+                            <a
+                              href={dep.proof_url}
+                              target="_blank"
+                              rel="noreferrer"
+                              style={{ color: '#5eead4' }}
+                            >
+                              Open receipt
+                            </a>
+                          </div>
+                        )}
+                      </div>
+                      <div style={styles.orderActions}>
+                        <button
+                          type="button"
+                          disabled={updatingAdmin}
+                          onClick={() => handleAdminDepositAction(dep, 'APPROVED')}
+                          style={styles.approveBtn}
+                        >
+                          Approve
+                        </button>
+                        <button
+                          type="button"
+                          disabled={updatingAdmin}
+                          onClick={() => handleAdminDepositAction(dep, 'REJECTED')}
+                          style={styles.rejectBtn}
+                        >
+                          Reject
+                        </button>
+                      </div>
+                    </div>
+                  ))}
+                </div>
+              )}
+            </div>
+
+            <div style={styles.card}>
+              <div style={styles.kicker}>USER BALANCES</div>
+              <h3 style={styles.cardTitle}>App Users ({usersList.length})</h3>
+              {usersList.length === 0 ? (
+                <p style={styles.mutedText}>No profiles found in app_users.</p>
+              ) : (
+                <div style={styles.listStack}>
+                  {usersList.map((u) => (
+                    <div key={u.id} style={styles.adminItemCard}>
+                      <div>
+                        <strong>{u.email || u.id}</strong>
+                        <div style={styles.mutedText}>ID: {u.id}</div>
+                      </div>
+                      <div style={styles.orderActions}>
+                        <input
+                          type="number"
+                          step="any"
+                          value={balanceInputs[u.id] ?? '0'}
+                          onChange={(e) =>
+                            setBalanceInputs((prev) => ({
+                              ...prev,
+                              [u.id]: e.target.value,
+                            }))
+                          }
+                          style={styles.balanceInputCompact}
+                        />
+                        <button
+                          type="button"
+                          disabled={updatingAdmin}
+                          onClick={() => handleAdminSaveBalance(u.id)}
+                          style={styles.secondaryBtn}
+                        >
+                          Save
+                        </button>
+                      </div>
+                    </div>
+                  ))}
+                </div>
+              )}
+            </div>
+          </section>
+        )}
       </div>
     </div>
   );
@@ -774,7 +1278,7 @@ const styles = {
     fontFamily: 'system-ui, -apple-system, sans-serif',
   },
   container: {
-    maxWidth: '640px',
+    maxWidth: '680px',
     margin: '0 auto',
     display: 'flex',
     flexDirection: 'column',
@@ -870,7 +1374,6 @@ const styles = {
   },
   tabs: {
     display: 'grid',
-    gridTemplateColumns: 'repeat(3, 1fr)',
     borderBottom: '1px solid #1b2c3b',
   },
   tabBtn: {
@@ -879,7 +1382,7 @@ const styles = {
     border: 'none',
     borderBottom: '2px solid transparent',
     color: '#94a3b8',
-    fontSize: '14px',
+    fontSize: '13px',
     fontWeight: 600,
     cursor: 'pointer',
   },
@@ -897,6 +1400,15 @@ const styles = {
     borderRadius: '14px',
     backgroundColor: '#0d1720',
     border: '1px solid #1a2b3a',
+    display: 'flex',
+    flexDirection: 'column',
+    gap: '12px',
+  },
+  takeOrderCard: {
+    padding: '16px',
+    borderRadius: '14px',
+    backgroundColor: '#0c1e24',
+    border: '1px solid #2dd4bf',
     display: 'flex',
     flexDirection: 'column',
     gap: '12px',
@@ -1019,6 +1531,15 @@ const styles = {
     color: '#f8fafc',
     fontSize: '13px',
   },
+  balanceInputCompact: {
+    width: '100px',
+    padding: '7px 9px',
+    borderRadius: '8px',
+    border: '1px solid #223647',
+    backgroundColor: '#081017',
+    color: '#f8fafc',
+    fontSize: '13px',
+  },
   summaryBox: {
     padding: '12px',
     borderRadius: '10px',
@@ -1067,6 +1588,36 @@ const styles = {
     fontWeight: 600,
     cursor: 'pointer',
     alignSelf: 'flex-start',
+  },
+  takeBtn: {
+    padding: '7px 12px',
+    borderRadius: '8px',
+    border: 'none',
+    backgroundColor: '#2dd4bf',
+    color: '#04201e',
+    fontSize: '12px',
+    fontWeight: 700,
+    cursor: 'pointer',
+  },
+  approveBtn: {
+    padding: '7px 12px',
+    borderRadius: '8px',
+    border: 'none',
+    backgroundColor: '#4ade80',
+    color: '#062012',
+    fontSize: '12px',
+    fontWeight: 700,
+    cursor: 'pointer',
+  },
+  rejectBtn: {
+    padding: '7px 12px',
+    borderRadius: '8px',
+    border: 'none',
+    backgroundColor: '#fb7185',
+    color: '#28070c',
+    fontSize: '12px',
+    fontWeight: 700,
+    cursor: 'pointer',
   },
   addressCard: {
     padding: '12px',
@@ -1126,14 +1677,32 @@ const styles = {
     flexDirection: 'column',
     gap: '8px',
   },
-  listItem: {
+  orderRowCard: {
     padding: '12px',
     borderRadius: '10px',
     backgroundColor: '#09121a',
     border: '1px solid #182a38',
     display: 'flex',
+    flexWrap: 'wrap',
     justifyContent: 'space-between',
     alignItems: 'center',
+    gap: '10px',
+  },
+  adminItemCard: {
+    padding: '12px',
+    borderRadius: '10px',
+    backgroundColor: '#09121a',
+    border: '1px solid #182a38',
+    display: 'flex',
+    flexWrap: 'wrap',
+    justifyContent: 'space-between',
+    alignItems: 'center',
+    gap: '10px',
+  },
+  orderActions: {
+    display: 'flex',
+    alignItems: 'center',
+    gap: '8px',
   },
   formStack: {
     display: 'flex',
