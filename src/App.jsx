@@ -53,7 +53,8 @@ function getDepositAmount(dep) {
 function getTradeDeadlineMs(tr) {
   const isSent =
     Boolean(tr?.seller_sent) ||
-    String(tr?.status || '').toUpperCase() === 'SENT_AWAITING_BUYER';
+    String(tr?.status || '').toUpperCase() === 'SENT_AWAITING_BUYER' ||
+    String(tr?.status || '').toUpperCase() === 'TRANSFERRED';
   const baseIso = isSent
     ? tr?.seller_sent_at || tr?.updated_at || tr?.created_at
     : tr?.created_at || tr?.updated_at;
@@ -433,7 +434,7 @@ export default function App() {
 
   const activeMatchedTrades = useMemo(() => {
     return matchedTradeItems.filter((tr) => {
-      const stUpper = String(tr.status || 'AWAITING_PAYMENT').toUpperCase();
+      const stUpper = String(tr.status || 'AWAITING_TRANSFER_FROM_SELLER').toUpperCase();
       return (
         stUpper !== 'COMPLETED' &&
         stUpper !== 'AUTO_COMPLETED' &&
@@ -642,26 +643,45 @@ export default function App() {
   }
 
   async function finalizeTradeSettlement(tr, mode = 'CONFIRMED') {
+    const { data: latestTrade } = await supabase
+      .from('trades')
+      .select('*')
+      .eq('id', tr.id)
+      .maybeSingle();
+
+    const activeRow = latestTrade || tr;
+    const currentStatus = String(activeRow?.status || '').toUpperCase();
+    const alreadySettled =
+      currentStatus === 'COMPLETED' ||
+      currentStatus === 'AUTO_COMPLETED' ||
+      Boolean(activeRow?.buyer_confirmed);
+
+    if (alreadySettled) {
+      return;
+    }
+
     const tradeAmt =
       Number(
-        tr?.total_usdt ??
-          Number(tr?.quantity || 0) * Number(tr?.price_per_coin || 0)
+        activeRow?.total_usdt ??
+          Number(activeRow?.quantity || 0) * Number(activeRow?.price_per_coin || 0)
       ) || 0;
     const tradeFeeTotal =
-      typeof tr?.fee_usdt === 'number' ? tr.fee_usdt : feeUsdt;
-    const tradeFeeMode = tr?.fee_mode || feeMode;
+      typeof activeRow?.fee_usdt === 'number' ? activeRow.fee_usdt : feeUsdt;
+    const tradeFeeMode = activeRow?.fee_mode || feeMode;
     const { buyerFee, sellerFee } = computeSideFees(tradeFeeTotal, tradeFeeMode);
 
-    const buyerId = tr?.buyer_id || null;
-    const buyerEmail = tr?.buyer_email || null;
-    const sellerId = tr?.seller_id || null;
-    const sellerEmail = tr?.seller_email || null;
+    const buyerId = activeRow?.buyer_id || null;
+    const buyerEmail = activeRow?.buyer_email || null;
+    const sellerId = activeRow?.seller_id || null;
+    const sellerEmail = activeRow?.seller_email || null;
 
-    await updateWithFallback('trades', 'id', tr.id, {
+    const updatedRow = await updateWithFallback('trades', 'id', activeRow.id, {
       buyer_confirmed: true,
       status: mode === 'AUTO_CONFIRMED' ? 'AUTO_COMPLETED' : 'COMPLETED',
       updated_at: new Date().toISOString(),
     });
+
+    if (!updatedRow) return;
 
     if ((buyerId || buyerEmail) && (tradeAmt > 0 || buyerFee > 0)) {
       await adjustUserBalance(
