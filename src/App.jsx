@@ -318,7 +318,8 @@ async function sendEmailNotification(toEmail, subject, message) {
 
 function hasDisputeRecord(tradeRow) {
   return Boolean(
-    String(tradeRow?.dispute_reason || '').trim() ||
+    String(tradeRow?.status || '').toUpperCase() === 'DISPUTED' ||
+      String(tradeRow?.dispute_reason || '').trim() ||
       String(tradeRow?.seller_dispute_response || '').trim() ||
       tradeRow?.dispute_raised_by
   );
@@ -355,6 +356,26 @@ export default function App() {
       return {};
     }
   });
+
+  const [liftedUserIds, setLiftedUserIds] = useState(() => {
+    try {
+      const saved = localStorage.getItem('px_lifted_users_v1');
+      return saved ? JSON.parse(saved) : {};
+    } catch {
+      return {};
+    }
+  });
+
+  const [rejectionReasonsMap, setRejectionReasonsMap] = useState(() => {
+    try {
+      const saved = localStorage.getItem('px_rejection_reasons_v1');
+      return saved ? JSON.parse(saved) : {};
+    } catch {
+      return {};
+    }
+  });
+
+  const [rejectReasonInputs, setRejectReasonInputs] = useState({});
 
   const [pairs, setPairs] = useState(() => {
     try {
@@ -442,6 +463,7 @@ export default function App() {
   const [withdrawPassword, setWithdrawPassword] = useState('');
   const [submittingWithdraw, setSubmittingWithdraw] = useState(false);
   const [withdrawalsAdmin, setWithdrawalsAdmin] = useState([]);
+  const [userWithdrawals, setUserWithdrawals] = useState([]);
 
   const [availableBalance, setAvailableBalance] = useState(0);
   const [orders, setOrders] = useState([]);
@@ -453,6 +475,7 @@ export default function App() {
   const [trades, setTrades] = useState([]);
   const [allTradesAdmin, setAllTradesAdmin] = useState([]);
   const [pendingDeposits, setPendingDeposits] = useState([]);
+  const [userDeposits, setUserDeposits] = useState([]);
   const [depositStatusOverrides, setDepositStatusOverrides] = useState({});
   const [usersList, setUsersList] = useState([]);
   const [kycSubmissionsAdmin, setKycSubmissionsAdmin] = useState([]);
@@ -509,6 +532,41 @@ export default function App() {
   const isKycApproved = isAdmin || kycStatusUpper === 'APPROVED';
   const isKycPending = !isAdmin && kycStatusUpper === 'PENDING';
 
+  function getItemRejectionReason(item, scopeKey) {
+    return (
+      String(
+        item?.rejection_reason ||
+          item?.reject_reason ||
+          item?.reason ||
+          rejectionReasonsMap[scopeKey] ||
+          ''
+      ).trim() || ''
+    );
+  }
+
+  const latestRejectedKycReason = useMemo(() => {
+    if (!kycRecord || kycStatusUpper !== 'REJECTED') return '';
+    return getItemRejectionReason(kycRecord, `kyc_${kycRecord.id}`);
+  }, [kycRecord, kycStatusUpper, rejectionReasonsMap]);
+
+  const latestRejectedDeposit = useMemo(() => {
+    if (!Array.isArray(userDeposits) || userDeposits.length === 0) return null;
+    return (
+      userDeposits.find(
+        (d) => String(d.status || '').toUpperCase() === 'REJECTED'
+      ) || null
+    );
+  }, [userDeposits]);
+
+  const latestRejectedWithdrawal = useMemo(() => {
+    if (!Array.isArray(userWithdrawals) || userWithdrawals.length === 0) return null;
+    return (
+      userWithdrawals.find(
+        (w) => String(w.status || '').toUpperCase() === 'REJECTED'
+      ) || null
+    );
+  }, [userWithdrawals]);
+
   const currentUserStats = useMemo(() => {
     const uid = session?.user?.id;
     if (!uid) {
@@ -531,18 +589,25 @@ export default function App() {
 
   const isDisputeSuspended = useMemo(() => {
     if (isAdmin) return false;
+    const uid = session?.user?.id;
+    if (uid && liftedUserIds[uid]) return false;
     const explicitFlag = Boolean(
       profileRecord?.is_suspended || profileRecord?.suspended_by_disputes
     );
-    return explicitFlag || currentUserStats.disputes >= MAX_DISPUTES_BEFORE_SUSPEND;
-  }, [isAdmin, profileRecord, currentUserStats.disputes]);
+    return (
+      (explicitFlag && (!uid || !liftedUserIds[uid])) ||
+      currentUserStats.disputes >= MAX_DISPUTES_BEFORE_SUSPEND
+    );
+  }, [isAdmin, session?.user?.id, liftedUserIds, profileRecord, currentUserStats.disputes]);
 
   const suspendedUntilMs = useMemo(() => {
+    const uid = session?.user?.id;
+    if (uid && liftedUserIds[uid]) return 0;
     const raw = profileRecord?.suspended_until;
     if (!raw) return 0;
     const parsed = Date.parse(raw);
     return Number.isNaN(parsed) ? 0 : parsed;
-  }, [profileRecord]);
+  }, [session?.user?.id, liftedUserIds, profileRecord]);
 
   const isSuspended = !isAdmin && (suspendedUntilMs > nowMs || isDisputeSuspended);
 
@@ -676,11 +741,11 @@ export default function App() {
     [pendingDeposits, depositStatusOverrides]
   );
 
-  const activeAdminTradesList = useMemo(
+  const currentDisputesList = useMemo(
     () =>
       allTradesAdmin.filter((t) => {
         const st = String(t.status || '').toUpperCase();
-        return st !== 'COMPLETED' && st !== 'AUTO_COMPLETED' && st !== 'CANCELLED';
+        return st === 'DISPUTED';
       }),
     [allTradesAdmin]
   );
@@ -696,6 +761,20 @@ export default function App() {
     [allTradesAdmin]
   );
 
+  const activeAdminTradesList = useMemo(
+    () =>
+      allTradesAdmin.filter((t) => {
+        const st = String(t.status || '').toUpperCase();
+        return (
+          st !== 'COMPLETED' &&
+          st !== 'AUTO_COMPLETED' &&
+          st !== 'CANCELLED' &&
+          st !== 'DISPUTED'
+        );
+      }),
+    [allTradesAdmin]
+  );
+
   const closedAdminTradesList = useMemo(
     () =>
       allTradesAdmin.filter((t) => {
@@ -707,21 +786,60 @@ export default function App() {
     [allTradesAdmin]
   );
 
-  const appealedUsersList = useMemo(
-    () =>
-      usersList.filter((u) => {
-        const rawDisp = rawDisputeCountById[u.id] || 0;
-        const adj = Number(warningAdjByUserId[u.id] || 0);
-        const effDisp = Math.max(0, rawDisp + adj);
-        return (
-          Boolean(u.last_appeal_message) ||
-          Boolean(u.is_suspended) ||
-          effDisp >= MAX_DISPUTES_BEFORE_SUSPEND ||
-          effDisp > 0
-        );
-      }),
-    [usersList, rawDisputeCountById, warningAdjByUserId]
-  );
+  const moderationUsersList = useMemo(() => {
+    const mapById = new Map();
+
+    usersList.forEach((u) => {
+      if (u?.id) {
+        mapById.set(u.id, u);
+      }
+    });
+
+    Object.keys(rawDisputeCountById).forEach((uid) => {
+      if (!mapById.has(uid)) {
+        mapById.set(uid, {
+          id: uid,
+          name: kycNameByUserId[uid] || userNameById[uid] || uid,
+          email: '',
+        });
+      }
+    });
+
+    currentDisputesList.forEach((d) => {
+      [d.seller_id, d.buyer_id].forEach((uid) => {
+        if (uid && !mapById.has(uid)) {
+          mapById.set(uid, {
+            id: uid,
+            name: kycNameByUserId[uid] || userNameById[uid] || uid,
+            email:
+              uid === d.seller_id ? d.seller_email || '' : d.buyer_email || '',
+          });
+        }
+      });
+    });
+
+    return Array.from(mapById.values()).filter((u) => {
+      const uid = u.id;
+      const rawDisp = rawDisputeCountById[uid] || 0;
+      const adj = Number(warningAdjByUserId[uid] || 0);
+      const effDisp = Math.max(0, rawDisp + adj);
+      return (
+        Boolean(u.last_appeal_message) ||
+        Boolean(u.is_suspended && !liftedUserIds[uid]) ||
+        effDisp > 0 ||
+        rawDisp > 0 ||
+        adj !== 0
+      );
+    });
+  }, [
+    usersList,
+    rawDisputeCountById,
+    kycNameByUserId,
+    userNameById,
+    currentDisputesList,
+    warningAdjByUserId,
+    liftedUserIds,
+  ]);
 
   useEffect(() => {
     try {
@@ -737,6 +855,21 @@ export default function App() {
       localStorage.setItem('px_warning_adj_v1', JSON.stringify(warningAdjByUserId));
     } catch {}
   }, [warningAdjByUserId]);
+
+  useEffect(() => {
+    try {
+      localStorage.setItem('px_lifted_users_v1', JSON.stringify(liftedUserIds));
+    } catch {}
+  }, [liftedUserIds]);
+
+  useEffect(() => {
+    try {
+      localStorage.setItem(
+        'px_rejection_reasons_v1',
+        JSON.stringify(rejectionReasonsMap)
+      );
+    } catch {}
+  }, [rejectionReasonsMap]);
 
   useEffect(() => {
     if (selectedOrderToTake && takeOrderBoxRef.current) {
@@ -887,6 +1020,18 @@ export default function App() {
         type: 'success',
         title: 'Trade Completed',
         text: `${row.pair || ''} (${row.quantity || ''} coins) is ${st}.`,
+      });
+    } else if (
+      (row.buyer_id === currentUserId || row.seller_id === currentUserId) &&
+      st === 'CANCELLED'
+    ) {
+      const reason = getItemRejectionReason(row, `trade_${row.id}`);
+      setPopupAlert({
+        type: 'error',
+        title: 'Trade Cancelled / Rejected by Admin',
+        text: `${row.pair || ''} (${row.quantity || ''} coins) was cancelled.${
+          reason ? ` Reason: ${reason}` : ''
+        }`,
       });
     }
   }
@@ -1331,6 +1476,24 @@ export default function App() {
           setShowKycPopup(true);
         }
 
+        const { data: myDepRows } = await supabase
+          .from('deposits')
+          .select('*')
+          .eq('user_id', session.user.id)
+          .order('created_at', { ascending: false });
+        setUserDeposits(Array.isArray(myDepRows) ? myDepRows : []);
+
+        try {
+          const { data: myWdRows } = await supabase
+            .from('withdrawals')
+            .select('*')
+            .eq('user_id', session.user.id)
+            .order('created_at', { ascending: false });
+          setUserWithdrawals(Array.isArray(myWdRows) ? myWdRows : []);
+        } catch {
+          setUserWithdrawals([]);
+        }
+
         const userProfile = await fetchUserBalanceRecord(
           session.user.id,
           session.user.email
@@ -1339,9 +1502,11 @@ export default function App() {
         const rawUserDisputes = rawDispMap[session.user.id] || 0;
         const adjUserDisputes = Number(warningAdjByUserId[session.user.id] || 0);
         const effUserDisputes = Math.max(0, rawUserDisputes + adjUserDisputes);
+        const isLiftedForUser = Boolean(liftedUserIds[session.user.id]);
 
         if (
           !isCurrentAdmin &&
+          !isLiftedForUser &&
           effUserDisputes >= MAX_DISPUTES_BEFORE_SUSPEND &&
           userProfile?.id &&
           !userProfile?.is_suspended
@@ -1364,8 +1529,9 @@ export default function App() {
           setProfileRecord({
             ...userProfile,
             is_suspended:
-              Boolean(userProfile.is_suspended) ||
-              effUserDisputes >= MAX_DISPUTES_BEFORE_SUSPEND,
+              !isLiftedForUser &&
+              (Boolean(userProfile.is_suspended) ||
+                effUserDisputes >= MAX_DISPUTES_BEFORE_SUSPEND),
           });
           setProfileNameInput(
             latestKyc?.full_name ||
@@ -1496,6 +1662,8 @@ export default function App() {
         setProfileRecord(null);
         setAvailableBalance(0);
         setTrades([]);
+        setUserDeposits([]);
+        setUserWithdrawals([]);
         setAllTradesAdmin([]);
         setPendingDeposits([]);
         setKycSubmissionsAdmin([]);
@@ -1582,6 +1750,11 @@ export default function App() {
       const counterpartDisputes =
         (counterpartId ? getUserCompletionStats(counterpartId).disputes : 0) + 1;
       if (counterpartId && counterpartDisputes >= MAX_DISPUTES_BEFORE_SUSPEND) {
+        setLiftedUserIds((prev) => {
+          const copy = { ...prev };
+          delete copy[counterpartId];
+          return copy;
+        });
         const cpProfile = await fetchUserBalanceRecord(counterpartId, null);
         if (cpProfile?.id) {
           await updateWithFallback('app_users', 'id', cpProfile.id, {
@@ -1763,16 +1936,45 @@ export default function App() {
         [uid]: nextAdj,
       }));
 
-      await updateWithFallback('app_users', 'id', uid, {
-        ...(shouldLiftSuspension
-          ? {
-              is_suspended: false,
-              suspended_by_disputes: false,
-              suspended_until: null,
-              appeal_status: 'WARNINGS_REDUCED_BY_ADMIN',
-            }
-          : {}),
-      });
+      if (shouldLiftSuspension) {
+        setLiftedUserIds((prev) => ({
+          ...prev,
+          [uid]: true,
+        }));
+      }
+
+      setUsersList((prev) =>
+        prev.map((item) =>
+          item.id === uid
+            ? {
+                ...item,
+                ...(shouldLiftSuspension
+                  ? {
+                      is_suspended: false,
+                      suspended_by_disputes: false,
+                      suspended_until: null,
+                      appeal_status: 'WARNINGS_REDUCED_BY_ADMIN',
+                    }
+                  : {}),
+              }
+            : item
+        )
+      );
+
+      try {
+        await updateWithFallback('app_users', 'id', uid, {
+          ...(shouldLiftSuspension
+            ? {
+                is_suspended: false,
+                suspended_by_disputes: false,
+                suspended_until: null,
+                appeal_status: 'WARNINGS_REDUCED_BY_ADMIN',
+              }
+            : {}),
+        });
+      } catch {
+        // Local override still applied
+      }
 
       if (userRow.email) {
         await sendEmailNotification(
@@ -1816,12 +2018,36 @@ export default function App() {
         [uid]: safeAdj,
       }));
 
-      await updateWithFallback('app_users', 'id', uid, {
-        is_suspended: false,
-        suspended_by_disputes: false,
-        suspended_until: null,
-        appeal_status: 'APPROVED_REINSTATED',
-      });
+      setLiftedUserIds((prev) => ({
+        ...prev,
+        [uid]: true,
+      }));
+
+      setUsersList((prev) =>
+        prev.map((item) =>
+          item.id === uid
+            ? {
+                ...item,
+                is_suspended: false,
+                suspended_by_disputes: false,
+                suspended_until: null,
+                appeal_status: 'APPROVED_REINSTATED',
+              }
+            : item
+        )
+      );
+
+      try {
+        await updateWithFallback('app_users', 'id', uid, {
+          is_suspended: false,
+          suspended_by_disputes: false,
+          suspended_until: null,
+          appeal_status: 'APPROVED_REINSTATED',
+        });
+      } catch {
+        // Local override still applied
+      }
+
       if (userRow.email) {
         await sendEmailNotification(
           userRow.email,
@@ -2050,6 +2276,7 @@ export default function App() {
 
       await updateWithFallback('withdrawals', 'id', wd.id, {
         status: 'APPROVED',
+        rejection_reason: '',
         updated_at: new Date().toISOString(),
       });
 
@@ -2078,24 +2305,51 @@ export default function App() {
 
   async function handleAdminRejectWithdrawal(wd) {
     if (!isAdmin) return;
+    const reasonKey = `wd_${wd.id}`;
+    const reasonText = (rejectReasonInputs[reasonKey] || '').trim();
+    if (!reasonText) {
+      triggerAlert(
+        'error',
+        'Rejection Reason Required',
+        'Enter why this withdrawal is being rejected (for example: Blockchain not working).'
+      );
+      return;
+    }
+
     setUpdatingAdmin(true);
     setStatusBanner(null);
 
     try {
       await updateWithFallback('withdrawals', 'id', wd.id, {
         status: 'REJECTED',
+        rejection_reason: reasonText,
         updated_at: new Date().toISOString(),
       });
+
+      setRejectionReasonsMap((prev) => ({
+        ...prev,
+        [reasonKey]: reasonText,
+      }));
+      setRejectReasonInputs((prev) => ({
+        ...prev,
+        [reasonKey]: '',
+      }));
 
       if (wd.user_email) {
         await sendEmailNotification(
           wd.user_email,
           `Withdrawal Rejected`,
-          `Your withdrawal request of ${Number(wd.amount || 0).toFixed(2)} USDT was REJECTED.`
+          `Your withdrawal request of ${Number(wd.amount || 0).toFixed(
+            2
+          )} USDT was REJECTED. Reason: ${reasonText}. You can submit a new withdrawal request.`
         );
       }
 
-      triggerAlert('success', 'Withdrawal Rejected', 'Withdrawal request rejected and moved to history.');
+      triggerAlert(
+        'success',
+        'Withdrawal Rejected',
+        `Withdrawal rejected with reason: "${reasonText}". User can resubmit a new request.`
+      );
       await loadExchangeData({ notifyOnChange: false });
     } catch (err) {
       triggerAlert('error', 'Reject Failed', err?.message || 'Failed to reject withdrawal.');
@@ -2345,6 +2599,7 @@ export default function App() {
         back_id_url: backUrl,
         selfie_url: selfieUrl,
         status: 'PENDING',
+        rejection_reason: '',
       });
 
       await sendEmailNotification(
@@ -2372,27 +2627,61 @@ export default function App() {
 
   async function handleAdminKycAction(kycItem, nextStatus) {
     if (!isAdmin) return;
+    const reasonKey = `kyc_${kycItem.id}`;
+    const reasonText = (rejectReasonInputs[reasonKey] || '').trim();
+
+    if (nextStatus === 'REJECTED' && !reasonText) {
+      triggerAlert(
+        'error',
+        'Rejection Reason Required',
+        'Enter why this KYC is being rejected (for example: Duplicate account, Suspicious, or Fake).'
+      );
+      return;
+    }
+
     setUpdatingAdmin(true);
     setStatusBanner(null);
 
     try {
       await updateWithFallback('kyc_verifications', 'id', kycItem.id, {
         status: nextStatus,
+        rejection_reason: nextStatus === 'REJECTED' ? reasonText : '',
         updated_at: new Date().toISOString(),
       });
+
+      if (nextStatus === 'REJECTED') {
+        setRejectionReasonsMap((prev) => ({
+          ...prev,
+          [reasonKey]: reasonText,
+        }));
+      }
+      setRejectReasonInputs((prev) => ({
+        ...prev,
+        [reasonKey]: '',
+      }));
 
       if (kycItem.user_email) {
         await sendEmailNotification(
           kycItem.user_email,
           `KYC ${nextStatus}`,
-          `Your KYC verification for ${kycItem.full_name || 'your account'} is now ${nextStatus}.`
+          nextStatus === 'REJECTED'
+            ? `Your KYC verification for ${
+                kycItem.full_name || 'your account'
+              } was REJECTED. Reason: ${reasonText}. Please open KYC and submit again.`
+            : `Your KYC verification for ${
+                kycItem.full_name || 'your account'
+              } is now APPROVED.`
         );
       }
 
       triggerAlert(
         'success',
         `KYC ${nextStatus}`,
-        `KYC marked as ${nextStatus} for ${kycItem.full_name || kycItem.user_email || kycItem.user_id}. Moved to history.`
+        nextStatus === 'REJECTED'
+          ? `KYC rejected with reason: "${reasonText}". User can resubmit KYC.`
+          : `KYC marked as APPROVED for ${
+              kycItem.full_name || kycItem.user_email || kycItem.user_id
+            }. Moved to history.`
       );
       await loadExchangeData({ notifyOnChange: false });
     } catch (err) {
@@ -2798,24 +3087,78 @@ export default function App() {
 
   async function handleAdminResolveTrade(tradeRow, nextStatus) {
     if (!isAdmin) return;
+    const reasonKey = `trade_${tradeRow.id}`;
+    const reasonText = (rejectReasonInputs[reasonKey] || '').trim();
+
+    if (nextStatus === 'CANCELLED' && !reasonText) {
+      triggerAlert(
+        'error',
+        'Cancel / Refund Reason Required',
+        'Enter why this trade/dispute is being cancelled/refunded.'
+      );
+      return;
+    }
+
     setUpdatingAdmin(true);
     setStatusBanner(null);
 
     try {
+      const resolvedIso = new Date().toISOString();
       if (nextStatus === 'COMPLETED') {
         await finalizeTradeSettlement(tradeRow, 'CONFIRMED');
+        await updateWithFallback('trades', 'id', tradeRow.id, {
+          rejection_reason: '',
+          updated_at: resolvedIso,
+        });
       } else {
         await updateWithFallback('trades', 'id', tradeRow.id, {
           status: nextStatus,
           buyer_confirmed: false,
-          updated_at: new Date().toISOString(),
+          rejection_reason: reasonText,
+          updated_at: resolvedIso,
         });
+        setRejectionReasonsMap((prev) => ({
+          ...prev,
+          [reasonKey]: reasonText,
+        }));
+      }
+
+      setRejectReasonInputs((prev) => ({
+        ...prev,
+        [reasonKey]: '',
+      }));
+
+      setAllTradesAdmin((prev) =>
+        prev.map((row) =>
+          row.id === tradeRow.id
+            ? {
+                ...row,
+                status: nextStatus,
+                rejection_reason: nextStatus === 'CANCELLED' ? reasonText : '',
+                updated_at: resolvedIso,
+              }
+            : row
+        )
+      );
+
+      if (nextStatus === 'CANCELLED') {
+        const msg = `Trade ${tradeRow.pair || ''} (${Number(
+          tradeRow.quantity || 0
+        )} coins) was CANCELLED by Admin. Reason: ${reasonText}`;
+        if (tradeRow.buyer_email) {
+          await sendEmailNotification(tradeRow.buyer_email, `Trade Cancelled`, msg);
+        }
+        if (tradeRow.seller_email) {
+          await sendEmailNotification(tradeRow.seller_email, `Trade Cancelled`, msg);
+        }
       }
 
       triggerAlert(
         'success',
         `Trade ${nextStatus}`,
-        `Trade resolved as ${nextStatus} and moved to history.`
+        nextStatus === 'CANCELLED'
+          ? `Trade cancelled with reason: "${reasonText}" and moved to history.`
+          : 'Trade completed and moved to history.'
       );
       await loadExchangeData({ notifyOnChange: false });
     } catch (err) {
@@ -2887,6 +3230,7 @@ export default function App() {
         wallet_address: DEPOSIT_ADDRESS,
         proof_url: proofUrl,
         status: 'PENDING',
+        rejection_reason: '',
         created_at: new Date().toISOString(),
       });
 
@@ -2918,12 +3262,25 @@ export default function App() {
     ).toUpperCase();
     if (effectiveCurrent === normalizedNext) return;
 
+    const reasonKey = `dep_${dep.id}`;
+    const reasonText = (rejectReasonInputs[reasonKey] || '').trim();
+
+    if (normalizedNext === 'REJECTED' && !reasonText) {
+      triggerAlert(
+        'error',
+        'Rejection Reason Required',
+        'Enter why this deposit is being rejected (for example: Not received or Different quantity received).'
+      );
+      return;
+    }
+
     setUpdatingAdmin(true);
     setStatusBanner(null);
 
     try {
       const updatedDepRow = await updateWithFallback('deposits', 'id', dep.id, {
         status: normalizedNext,
+        rejection_reason: normalizedNext === 'REJECTED' ? reasonText : '',
       });
 
       if (!updatedDepRow) {
@@ -2935,13 +3292,30 @@ export default function App() {
       const finalStatus = String(updatedDepRow.status || normalizedNext).toUpperCase();
       const depositAmt = getDepositAmount(dep);
 
+      if (finalStatus === 'REJECTED') {
+        setRejectionReasonsMap((prev) => ({
+          ...prev,
+          [reasonKey]: reasonText,
+        }));
+      }
+      setRejectReasonInputs((prev) => ({
+        ...prev,
+        [reasonKey]: '',
+      }));
+
       setDepositStatusOverrides((prev) => ({
         ...prev,
         [dep.id]: finalStatus,
       }));
       setPendingDeposits((prev) =>
         prev.map((row) =>
-          row.id === dep.id ? { ...updatedDepRow, status: finalStatus } : row
+          row.id === dep.id
+            ? {
+                ...updatedDepRow,
+                status: finalStatus,
+                rejection_reason: finalStatus === 'REJECTED' ? reasonText : '',
+              }
+            : row
         )
       );
 
@@ -2949,7 +3323,11 @@ export default function App() {
         await sendEmailNotification(
           dep.user_email,
           `Deposit ${finalStatus} (${depositAmt.toFixed(2)} USDT)`,
-          `Your deposit of ${depositAmt.toFixed(2)} USDT is now ${finalStatus}.`
+          finalStatus === 'REJECTED'
+            ? `Your deposit of ${depositAmt.toFixed(
+                2
+              )} USDT was REJECTED. Reason: ${reasonText}. Please submit a new deposit with updated details.`
+            : `Your deposit of ${depositAmt.toFixed(2)} USDT is now ${finalStatus}.`
         );
       }
 
@@ -2958,7 +3336,7 @@ export default function App() {
         `Deposit ${finalStatus}`,
         finalStatus === 'APPROVED'
           ? `Deposit APPROVED (${depositAmt.toFixed(2)} USDT). Moved to history.`
-          : `Deposit marked as ${finalStatus}. Moved to history.`
+          : `Deposit REJECTED with reason: "${reasonText}". User can resubmit a new deposit.`
       );
       await loadExchangeData({ notifyOnChange: false });
     } catch (err) {
@@ -3004,6 +3382,67 @@ export default function App() {
     }
   }
 
+  function renderModerationUserRow(uid, fallbackEmail = '') {
+    if (!uid) return null;
+    const foundUser = usersList.find((u) => u.id === uid) || {
+      id: uid,
+      name: kycNameByUserId[uid] || userNameById[uid] || uid,
+      email: fallbackEmail,
+    };
+    const uStats = getUserCompletionStats(uid);
+    const isUserSuspended =
+      !liftedUserIds[uid] &&
+      (Boolean(foundUser.is_suspended) ||
+        uStats.disputes >= MAX_DISPUTES_BEFORE_SUSPEND);
+
+    return (
+      <div key={`mod_${uid}`} style={styles.adminItemCard}>
+        <div>
+          <strong>
+            {kycNameByUserId[uid] || foundUser.name || foundUser.email || uid} ·
+            Warnings/Disputes:{' '}
+            <span style={{ color: '#fda4af' }}>
+              {uStats.disputes}/{MAX_DISPUTES_BEFORE_SUSPEND}
+            </span>{' '}
+            · Status:{' '}
+            <span style={{ color: isUserSuspended ? '#fb7185' : '#4ade80' }}>
+              {isUserSuspended ? 'SUSPENDED' : 'ACTIVE'}
+            </span>
+          </strong>
+          <div style={styles.mutedText}>
+            Appeal: {foundUser.last_appeal_message || 'No appeal message submitted yet'}
+          </div>
+        </div>
+        <div style={styles.orderActions}>
+          <button
+            type="button"
+            disabled={updatingAdmin || uStats.disputes <= 0}
+            onClick={() => handleAdminAdjustWarnings(foundUser, 'MINUS_ONE')}
+            style={styles.secondaryBtn}
+          >
+            -1 Warning
+          </button>
+          <button
+            type="button"
+            disabled={updatingAdmin || uStats.disputes <= 0}
+            onClick={() => handleAdminAdjustWarnings(foundUser, 'RESET_ZERO')}
+            style={styles.takeBtn}
+          >
+            Reset Warnings (0)
+          </button>
+          <button
+            type="button"
+            disabled={updatingAdmin}
+            onClick={() => handleAdminReinstateUser(foundUser)}
+            style={styles.approveBtn}
+          >
+            Lift Suspension
+          </button>
+        </div>
+      </div>
+    );
+  }
+
   const baseCoin = selectedPair.split('/')[0] || 'COIN';
   const visibleOpenOrders = orders.filter(
     (ord) => String(ord.status || 'OPEN').toUpperCase() === 'OPEN' && getOrderQty(ord) > 0
@@ -3013,6 +3452,14 @@ export default function App() {
     feeType === 'PERCENTAGE'
       ? `${feeValue.toFixed(2)}% of trade`
       : `${feeValue.toFixed(4)} USDT fixed`;
+
+  const rejectedDepositReason = latestRejectedDeposit
+    ? getItemRejectionReason(latestRejectedDeposit, `dep_${latestRejectedDeposit.id}`)
+    : '';
+
+  const rejectedWithdrawalReason = latestRejectedWithdrawal
+    ? getItemRejectionReason(latestRejectedWithdrawal, `wd_${latestRejectedWithdrawal.id}`)
+    : '';
 
   return (
     <div style={styles.page}>
@@ -3152,7 +3599,11 @@ export default function App() {
               <div style={styles.cardHeaderRow}>
                 <div>
                   <div style={styles.kicker}>IDENTITY VERIFICATION REQUIRED</div>
-                  <h3 style={styles.cardTitle}>Complete KYC to Activate Trades</h3>
+                  <h3 style={styles.cardTitle}>
+                    {kycStatusUpper === 'REJECTED'
+                      ? 'Resubmit KYC Documents'
+                      : 'Complete KYC to Activate Trades'}
+                  </h3>
                 </div>
                 <button
                   type="button"
@@ -3170,7 +3621,15 @@ export default function App() {
 
               {kycStatusUpper === 'REJECTED' && (
                 <div style={styles.bannerError}>
-                  Previous KYC was REJECTED. Please submit clear ID & selfie images again.
+                  <div>
+                    <strong>Previous KYC was REJECTED.</strong> Please review the reason below and
+                    submit clear ID & selfie images again.
+                  </div>
+                  {latestRejectedKycReason && (
+                    <div style={{ marginTop: '6px' }}>
+                      <strong>Rejection Reason:</strong> {latestRejectedKycReason}
+                    </div>
+                  )}
                 </div>
               )}
 
@@ -3448,8 +3907,11 @@ export default function App() {
                 </>
               ) : (
                 <>
-                  <strong>Trades Locked — KYC {kycStatusUpper || 'REQUIRED'}:</strong> Upload
-                  National ID Front, Back, and Selfie to activate trading.
+                  <strong>Trades Locked — KYC {kycStatusUpper || 'REQUIRED'}:</strong>{' '}
+                  {kycStatusUpper === 'REJECTED' && latestRejectedKycReason
+                    ? `Rejected Reason: ${latestRejectedKycReason}. `
+                    : ''}
+                  Upload National ID Front, Back, and Selfie to activate trading.
                 </>
               )}
             </div>
@@ -3458,7 +3920,11 @@ export default function App() {
               onClick={() => setShowKycPopup(true)}
               style={styles.takeBtn}
             >
-              {isKycPending ? 'View Status' : 'Open KYC Popup'}
+              {isKycPending
+                ? 'View Status'
+                : kycStatusUpper === 'REJECTED'
+                ? 'Resubmit KYC'
+                : 'Open KYC Popup'}
             </button>
           </div>
         )}
@@ -3954,6 +4420,9 @@ export default function App() {
                   const deadlineMs = getTradeDeadlineMs(tr);
                   const remainingMs = Math.max(0, deadlineMs - nowMs);
                   const countdownStr = formatRemainingTime(remainingMs);
+                  const cancelReason = isCancelled
+                    ? getItemRejectionReason(tr, `trade_${tr.id}`)
+                    : '';
 
                   return (
                     <div key={`trade_${tr.id}`} style={styles.takeOrderCard}>
@@ -3976,6 +4445,13 @@ export default function App() {
                           {displayStatusLabel}
                         </span>
                       </div>
+
+                      {isCancelled && (
+                        <div style={styles.bannerError}>
+                          <strong>Trade Cancelled / Rejected:</strong>{' '}
+                          {cancelReason || 'Cancelled by Admin.'}
+                        </div>
+                      )}
 
                       {!isCompleted && !isDisputed && !isCancelled && (
                         <div style={styles.timerBox}>
@@ -4278,6 +4754,25 @@ export default function App() {
               </div>
             </div>
 
+            {latestRejectedDeposit && (
+              <div style={styles.bannerError}>
+                <div>
+                  <strong>
+                    Latest Deposit ({getDepositAmount(latestRejectedDeposit).toFixed(2)} USDT) was
+                    REJECTED.
+                  </strong>
+                </div>
+                {rejectedDepositReason && (
+                  <div style={{ marginTop: '4px' }}>
+                    <strong>Reason:</strong> {rejectedDepositReason}
+                  </div>
+                )}
+                <div style={{ marginTop: '4px', fontSize: '12px' }}>
+                  You can submit a new deposit with corrected amount, reference, or receipt below.
+                </div>
+              </div>
+            )}
+
             <div style={styles.card}>
               <div style={styles.kicker}>DEPOSIT ADDRESS</div>
               <h3 style={styles.cardTitle}>Address display</h3>
@@ -4468,6 +4963,25 @@ export default function App() {
                   </button>
                 </form>
 
+                {latestRejectedWithdrawal && (
+                  <div style={styles.bannerError}>
+                    <div>
+                      <strong>
+                        Latest Withdrawal ({Number(latestRejectedWithdrawal.amount || 0).toFixed(2)}{' '}
+                        USDT) was REJECTED.
+                      </strong>
+                    </div>
+                    {rejectedWithdrawalReason && (
+                      <div style={{ marginTop: '4px' }}>
+                        <strong>Reason:</strong> {rejectedWithdrawalReason}
+                      </div>
+                    )}
+                    <div style={{ marginTop: '4px', fontSize: '12px' }}>
+                      You can submit a new withdrawal request below once ready.
+                    </div>
+                  </div>
+                )}
+
                 <form onSubmit={handleRequestWithdrawal} style={styles.card}>
                   <div style={styles.kicker}>WITHDRAWAL · ADMIN MANUAL PAYOUT</div>
                   <h3 style={styles.cardTitle}>Withdraw USDT</h3>
@@ -4545,8 +5059,8 @@ export default function App() {
               <div style={styles.kicker}>ADMIN CONTROL PANEL · LATEST PENDING FIRST</div>
               <h2 style={styles.sectionTitle}>Admin Dashboard</h2>
               <p style={styles.mutedText}>
-                Pending approvals appear at the top. Approved, rejected, and resolved items are
-                moved to History so you don’t have to scroll through old items.
+                Open trades, disputed deals, withdrawals, deposits, and KYC each have current items,
+                history, and rejection reason inputs.
               </p>
             </div>
 
@@ -4586,69 +5100,449 @@ export default function App() {
               </button>
             </form>
 
-            {appealedUsersList.length > 0 && (
-              <div style={styles.takeOrderCard}>
-                <div style={styles.kicker}>WARNINGS, SUSPENSIONS & LAST APPEALS</div>
-                <h3 style={styles.cardTitle}>
-                  Manage Warnings & Suspensions ({appealedUsersList.length})
-                </h3>
-                <div style={styles.listStack}>
-                  {appealedUsersList.map((u) => {
-                    const uStats = getUserCompletionStats(u.id);
-                    const isUserSuspended =
-                      Boolean(u.is_suspended) ||
-                      uStats.disputes >= MAX_DISPUTES_BEFORE_SUSPEND;
+            {/* 1. OPEN / ACTIVE TRADES SECTION */}
+            <div style={styles.card}>
+              <div style={styles.cardHeaderRow}>
+                <div>
+                  <div style={styles.kicker}>OPEN TRADES</div>
+                  <h3 style={styles.cardTitle}>
+                    Open / Active Trades ({activeAdminTradesList.length})
+                  </h3>
+                </div>
+                {closedAdminTradesList.length > 0 && (
+                  <button
+                    type="button"
+                    onClick={() => setShowTradeHistory((prev) => !prev)}
+                    style={styles.secondaryBtn}
+                  >
+                    {showTradeHistory
+                      ? 'Hide History'
+                      : `History (${closedAdminTradesList.length})`}
+                  </button>
+                )}
+              </div>
 
-                    return (
-                      <div key={`appeal_${u.id}`} style={styles.adminItemCard}>
+              {activeAdminTradesList.length === 0 ? (
+                <p style={styles.mutedText}>No open / active matched trades right now.</p>
+              ) : (
+                <div style={styles.listStack}>
+                  {activeAdminTradesList.map((tItem) => (
+                    <div key={tItem.id} style={styles.adminDetailCard}>
+                      <div style={styles.cardHeaderRow}>
                         <div>
                           <strong>
-                            {kycNameByUserId[u.id] || u.name || u.email || u.id} · Warnings/Disputes:{' '}
-                            <span style={{ color: '#fda4af' }}>
-                              {uStats.disputes}/{MAX_DISPUTES_BEFORE_SUSPEND}
-                            </span>{' '}
-                            · Status:{' '}
-                            <span style={{ color: isUserSuspended ? '#fb7185' : '#4ade80' }}>
-                              {isUserSuspended ? 'SUSPENDED' : 'ACTIVE'}
-                            </span>
+                            {tItem.pair} · {Number(tItem.quantity || 0)} coins ({tItem.status})
                           </strong>
                           <div style={styles.mutedText}>
-                            Appeal: {u.last_appeal_message || 'No appeal message submitted yet'}
+                            Total: {Number(tItem.total_usdt || 0).toFixed(2)} USDT · Buyer:{' '}
+                            {tItem.buyer_email || tItem.buyer_id || '—'} · Seller:{' '}
+                            {tItem.seller_email || tItem.seller_id || '—'}
                           </div>
                         </div>
                         <div style={styles.orderActions}>
                           <button
                             type="button"
-                            disabled={updatingAdmin || uStats.disputes <= 0}
-                            onClick={() => handleAdminAdjustWarnings(u, 'MINUS_ONE')}
-                            style={styles.secondaryBtn}
+                            disabled={updatingAdmin}
+                            onClick={() => handleAdminResolveTrade(tItem, 'COMPLETED')}
+                            style={styles.approveBtn}
                           >
-                            -1 Warning
-                          </button>
-                          <button
-                            type="button"
-                            disabled={updatingAdmin || uStats.disputes <= 0}
-                            onClick={() => handleAdminAdjustWarnings(u, 'RESET_ZERO')}
-                            style={styles.takeBtn}
-                          >
-                            Reset Warnings (0)
+                            Release & Complete
                           </button>
                           <button
                             type="button"
                             disabled={updatingAdmin}
-                            onClick={() => handleAdminReinstateUser(u)}
-                            style={styles.approveBtn}
+                            onClick={() => handleAdminResolveTrade(tItem, 'CANCELLED')}
+                            style={styles.rejectBtn}
                           >
-                            Lift Suspension
+                            Cancel / Refund
                           </button>
                         </div>
+                      </div>
+
+                      <input
+                        type="text"
+                        placeholder="Reason if cancelling/refunding (e.g. Payment not received)"
+                        value={rejectReasonInputs[`trade_${tItem.id}`] ?? ''}
+                        onChange={(e) =>
+                          setRejectReasonInputs((prev) => ({
+                            ...prev,
+                            [`trade_${tItem.id}`]: e.target.value,
+                          }))
+                        }
+                        style={styles.input}
+                      />
+
+                      {tItem.tx_hash && (
+                        <div style={styles.summaryBox}>
+                          <div style={styles.kicker}>TRANSACTION HASH</div>
+                          <div style={styles.hashRow}>
+                            <span style={styles.monoText}>{tItem.tx_hash}</span>
+                            <button
+                              type="button"
+                              onClick={() =>
+                                handleCopyText(tItem.tx_hash, 'Transaction Hash')
+                              }
+                              style={styles.takeBtn}
+                            >
+                              Copy Hash
+                            </button>
+                          </div>
+                        </div>
+                      )}
+
+                      {tItem.proof_url && (
+                        <a
+                          href={tItem.proof_url}
+                          target="_blank"
+                          rel="noreferrer"
+                          style={{ color: '#5eead4', fontSize: '12px', fontWeight: 600 }}
+                        >
+                          Open screenshot proof →
+                        </a>
+                      )}
+                    </div>
+                  ))}
+                </div>
+              )}
+
+              {showTradeHistory && closedAdminTradesList.length > 0 && (
+                <div style={styles.listStack}>
+                  <div style={styles.kicker}>CLOSED TRADES HISTORY</div>
+                  {closedAdminTradesList.map((tItem) => {
+                    const trSt = String(tItem.status || '').toUpperCase();
+                    const trReason = getItemRejectionReason(tItem, `trade_${tItem.id}`);
+                    return (
+                      <div key={tItem.id} style={styles.orderRowCard}>
+                        <div>
+                          <strong>
+                            {tItem.pair} · {Number(tItem.quantity || 0)} coins
+                          </strong>
+                          <div style={styles.mutedText}>
+                            Total: {Number(tItem.total_usdt || 0).toFixed(2)} USDT
+                          </div>
+                          {trSt === 'CANCELLED' && trReason && (
+                            <div style={{ color: '#fda4af', fontSize: '12px' }}>
+                              Reason: {trReason}
+                            </div>
+                          )}
+                        </div>
+                        <span
+                          style={{
+                            ...styles.statusPill,
+                            ...(trSt === 'CANCELLED' ? styles.disputeBadge : {}),
+                          }}
+                        >
+                          {trSt}
+                        </span>
                       </div>
                     );
                   })}
                 </div>
-              </div>
-            )}
+              )}
+            </div>
 
+            {/* 2. DEDICATED DISPUTED DEALS SECTION (CURRENT + HISTORY + WARNINGS/SUSPENSION) */}
+            <div style={styles.takeOrderCard}>
+              <div style={styles.cardHeaderRow}>
+                <div>
+                  <div style={styles.kicker}>DISPUTED DEALS · CURRENT & HISTORY</div>
+                  <h3 style={styles.cardTitle}>
+                    Disputed Deals ({currentDisputesList.length} Active ·{' '}
+                    {resolvedDisputesHistoryList.length} History)
+                  </h3>
+                </div>
+                <button
+                  type="button"
+                  onClick={() => setShowDisputeHistory((prev) => !prev)}
+                  style={styles.secondaryBtn}
+                >
+                  {showDisputeHistory
+                    ? 'Hide Dispute History'
+                    : `Dispute History (${resolvedDisputesHistoryList.length})`}
+                </button>
+              </div>
+
+              {currentDisputesList.length === 0 ? (
+                <p style={styles.mutedText}>No active disputed deals right now.</p>
+              ) : (
+                <div style={styles.listStack}>
+                  <div style={styles.kicker}>CURRENT DISPUTED DEALS</div>
+                  {currentDisputesList.map((dItem) => {
+                    const targetUid =
+                      dItem.dispute_against_user_id || dItem.seller_id || dItem.buyer_id;
+                    const targetStats = getUserCompletionStats(targetUid);
+                    const targetUserObj = usersList.find((u) => u.id === targetUid) || {
+                      id: targetUid,
+                      name: kycNameByUserId[targetUid] || userNameById[targetUid] || targetUid,
+                      email:
+                        targetUid === dItem.seller_id
+                          ? dItem.seller_email || ''
+                          : dItem.buyer_email || '',
+                    };
+
+                    return (
+                      <div key={`active_dispute_${dItem.id}`} style={styles.adminDetailCard}>
+                        <div style={styles.cardHeaderRow}>
+                          <div>
+                            <strong>
+                              {dItem.pair} · {Number(dItem.quantity || 0)} coins (DISPUTED)
+                            </strong>
+                            <div style={styles.mutedText}>
+                              Total: {Number(dItem.total_usdt || 0).toFixed(2)} USDT · Buyer:{' '}
+                              {dItem.buyer_email || dItem.buyer_id || '—'} · Seller:{' '}
+                              {dItem.seller_email || dItem.seller_id || '—'}
+                            </div>
+                          </div>
+                          <div style={styles.orderActions}>
+                            <button
+                              type="button"
+                              disabled={updatingAdmin}
+                              onClick={() => handleAdminResolveTrade(dItem, 'COMPLETED')}
+                              style={styles.approveBtn}
+                            >
+                              Release & Complete
+                            </button>
+                            <button
+                              type="button"
+                              disabled={updatingAdmin}
+                              onClick={() => handleAdminResolveTrade(dItem, 'CANCELLED')}
+                              style={styles.rejectBtn}
+                            >
+                              Cancel / Refund
+                            </button>
+                          </div>
+                        </div>
+
+                        <input
+                          type="text"
+                          placeholder="Reason if cancelling/refunding dispute (required for Cancel / Refund)"
+                          value={rejectReasonInputs[`trade_${dItem.id}`] ?? ''}
+                          onChange={(e) =>
+                            setRejectReasonInputs((prev) => ({
+                              ...prev,
+                              [`trade_${dItem.id}`]: e.target.value,
+                            }))
+                          }
+                          style={styles.input}
+                        />
+
+                        <div style={styles.summaryBox}>
+                          <div style={styles.kicker}>TRANSACTION HASH (BLOCKCHAIN CHECK)</div>
+                          {dItem.tx_hash ? (
+                            <div style={styles.hashRow}>
+                              <span style={styles.monoText}>{dItem.tx_hash}</span>
+                              <button
+                                type="button"
+                                onClick={() =>
+                                  handleCopyText(dItem.tx_hash, 'Transaction Hash')
+                                }
+                                style={styles.takeBtn}
+                              >
+                                Copy Hash
+                              </button>
+                            </div>
+                          ) : (
+                            <span style={styles.mutedText}>No transaction hash provided yet.</span>
+                          )}
+                        </div>
+
+                        <div style={styles.summaryBox}>
+                          <div style={styles.kicker}>DISPUTE REASON (BUYER)</div>
+                          <div style={{ fontSize: '13px', color: '#fda4af' }}>
+                            {dItem.dispute_reason || 'No dispute reason recorded.'}
+                          </div>
+                        </div>
+
+                        <div style={styles.summaryBox}>
+                          <div style={styles.kicker}>SELLER RESPONSE / DETAILS</div>
+                          <div style={{ fontSize: '13px', color: '#e2e8f0' }}>
+                            {dItem.seller_dispute_response ||
+                              'Seller has not submitted dispute details yet.'}
+                          </div>
+                        </div>
+
+                        {targetUid && (
+                          <div style={styles.summaryBox}>
+                            <div style={styles.kicker}>
+                              PARTY WARNINGS & SUSPENSION ({targetStats.disputes}/
+                              {MAX_DISPUTES_BEFORE_SUSPEND})
+                            </div>
+                            <div style={styles.hashRow}>
+                              <span style={styles.mutedText}>
+                                User:{' '}
+                                <strong>
+                                  {kycNameByUserId[targetUid] ||
+                                    userNameById[targetUid] ||
+                                    targetUid}
+                                </strong>
+                              </span>
+                              <div style={styles.orderActions}>
+                                <button
+                                  type="button"
+                                  disabled={updatingAdmin || targetStats.disputes <= 0}
+                                  onClick={() =>
+                                    handleAdminAdjustWarnings(targetUserObj, 'MINUS_ONE')
+                                  }
+                                  style={styles.secondaryBtn}
+                                >
+                                  -1 Warning
+                                </button>
+                                <button
+                                  type="button"
+                                  disabled={updatingAdmin || targetStats.disputes <= 0}
+                                  onClick={() =>
+                                    handleAdminAdjustWarnings(targetUserObj, 'RESET_ZERO')
+                                  }
+                                  style={styles.takeBtn}
+                                >
+                                  Reset Warnings (0)
+                                </button>
+                                <button
+                                  type="button"
+                                  disabled={updatingAdmin}
+                                  onClick={() => handleAdminReinstateUser(targetUserObj)}
+                                  style={styles.approveBtn}
+                                >
+                                  Lift Suspension
+                                </button>
+                              </div>
+                            </div>
+                          </div>
+                        )}
+
+                        {dItem.proof_url && (
+                          <a
+                            href={dItem.proof_url}
+                            target="_blank"
+                            rel="noreferrer"
+                            style={{ color: '#5eead4', fontSize: '12px', fontWeight: 600 }}
+                          >
+                            Open screenshot proof →
+                          </a>
+                        )}
+                      </div>
+                    );
+                  })}
+                </div>
+              )}
+
+              {showDisputeHistory && (
+                <div style={styles.listStack}>
+                  <div style={styles.kicker}>
+                    DISPUTE HISTORY ({resolvedDisputesHistoryList.length})
+                  </div>
+                  {resolvedDisputesHistoryList.length === 0 ? (
+                    <p style={styles.mutedText}>
+                      No decided disputes in history yet. Once a disputed deal is marked Complete
+                      or Cancelled, its full record appears here.
+                    </p>
+                  ) : (
+                    resolvedDisputesHistoryList.map((hItem) => {
+                      const hSt = String(hItem.status || '').toUpperCase();
+                      const hReason = getItemRejectionReason(hItem, `trade_${hItem.id}`);
+                      return (
+                        <div key={`dispute_hist_${hItem.id}`} style={styles.adminDetailCard}>
+                          <div style={styles.cardHeaderRow}>
+                            <div>
+                              <strong>
+                                {hItem.pair} · {Number(hItem.quantity || 0)} coins ·{' '}
+                                {Number(hItem.total_usdt || 0).toFixed(2)} USDT
+                              </strong>
+                              <div style={styles.mutedText}>
+                                Buyer: {hItem.buyer_email || hItem.buyer_id || '—'} · Seller:{' '}
+                                {hItem.seller_email || hItem.seller_id || '—'}
+                              </div>
+                              {hItem.updated_at && (
+                                <div style={styles.helperText}>
+                                  Decided At: {new Date(hItem.updated_at).toLocaleString()}
+                                </div>
+                              )}
+                            </div>
+                            <span
+                              style={{
+                                ...styles.statusPill,
+                                ...(hSt === 'CANCELLED' ? styles.disputeBadge : {}),
+                              }}
+                            >
+                              DECISION: {hSt}
+                            </span>
+                          </div>
+
+                          {hSt === 'CANCELLED' && hReason && (
+                            <div style={styles.bannerError}>
+                              <strong>Admin Cancellation / Refund Reason:</strong> {hReason}
+                            </div>
+                          )}
+
+                          <div style={styles.summaryBox}>
+                            <div style={styles.kicker}>BUYER DISPUTE REASON</div>
+                            <div style={{ fontSize: '13px', color: '#fda4af' }}>
+                              {hItem.dispute_reason || '—'}
+                            </div>
+                          </div>
+
+                          <div style={styles.summaryBox}>
+                            <div style={styles.kicker}>SELLER DISPUTE RESPONSE / DETAILS</div>
+                            <div style={{ fontSize: '13px', color: '#e2e8f0' }}>
+                              {hItem.seller_dispute_response ||
+                                'No seller response recorded.'}
+                            </div>
+                          </div>
+
+                          <div style={styles.summaryBox}>
+                            <div style={styles.kicker}>TRANSACTION HASH</div>
+                            {hItem.tx_hash ? (
+                              <div style={styles.hashRow}>
+                                <span style={styles.monoText}>{hItem.tx_hash}</span>
+                                <button
+                                  type="button"
+                                  onClick={() =>
+                                    handleCopyText(hItem.tx_hash, 'Transaction Hash')
+                                  }
+                                  style={styles.secondaryBtn}
+                                >
+                                  Copy Hash
+                                </button>
+                              </div>
+                            ) : (
+                              <span style={styles.mutedText}>—</span>
+                            )}
+                          </div>
+
+                          {hItem.proof_url && (
+                            <a
+                              href={hItem.proof_url}
+                              target="_blank"
+                              rel="noreferrer"
+                              style={{ color: '#5eead4', fontSize: '12px', fontWeight: 600 }}
+                            >
+                              Open proof screenshot →
+                            </a>
+                          )}
+                        </div>
+                      );
+                    })
+                  )}
+                </div>
+              )}
+            </div>
+
+            {/* WARNINGS, SUSPENSIONS & APPEALS SECTION */}
+            <div style={styles.card}>
+              <div style={styles.kicker}>WARNINGS, SUSPENSIONS & LAST APPEALS</div>
+              <h3 style={styles.cardTitle}>
+                Manage Warnings & Suspensions ({moderationUsersList.length})
+              </h3>
+              {moderationUsersList.length === 0 ? (
+                <p style={styles.mutedText}>No flagged, warned, or suspended users right now.</p>
+              ) : (
+                <div style={styles.listStack}>
+                  {moderationUsersList.map((u) => renderModerationUserRow(u.id, u.email))}
+                </div>
+              )}
+            </div>
+
+            {/* 3. WITHDRAWALS SECTION */}
             <div style={styles.card}>
               <div style={styles.cardHeaderRow}>
                 <div>
@@ -4691,38 +5585,53 @@ export default function App() {
                       ) || 0;
 
                     return (
-                      <div key={wd.id} style={styles.adminItemCard}>
-                        <div>
-                          <strong>
-                            {Number(wd.amount || 0).toFixed(2)} USDT · PENDING
-                          </strong>
-                          <div style={styles.mutedText}>
-                            User: {wd.user_name || wd.user_email || wd.user_id} · Current
-                            Balance: <strong>{currentUserBal.toFixed(2)} USDT</strong>
+                      <div key={wd.id} style={styles.adminDetailCard}>
+                        <div style={styles.cardHeaderRow}>
+                          <div>
+                            <strong>
+                              {Number(wd.amount || 0).toFixed(2)} USDT · PENDING
+                            </strong>
+                            <div style={styles.mutedText}>
+                              User: {wd.user_name || wd.user_email || wd.user_id} · Current
+                              Balance: <strong>{currentUserBal.toFixed(2)} USDT</strong>
+                            </div>
+                            <div style={styles.mutedText}>
+                              Fee: {Number(wd.fee_usdt ?? withdrawFeeUsdt).toFixed(4)} USDT · BEP20:{' '}
+                              <span style={{ fontFamily: 'monospace' }}>{wd.bep20_address}</span>
+                            </div>
                           </div>
-                          <div style={styles.mutedText}>
-                            Fee: {Number(wd.fee_usdt ?? withdrawFeeUsdt).toFixed(4)} USDT · BEP20:{' '}
-                            <span style={{ fontFamily: 'monospace' }}>{wd.bep20_address}</span>
+                          <div style={styles.orderActions}>
+                            <button
+                              type="button"
+                              disabled={updatingAdmin}
+                              onClick={() => handleAdminApproveWithdrawal(wd)}
+                              style={styles.approveBtn}
+                            >
+                              Approve & Deduct
+                            </button>
+                            <button
+                              type="button"
+                              disabled={updatingAdmin}
+                              onClick={() => handleAdminRejectWithdrawal(wd)}
+                              style={styles.rejectBtn}
+                            >
+                              Reject
+                            </button>
                           </div>
                         </div>
-                        <div style={styles.orderActions}>
-                          <button
-                            type="button"
-                            disabled={updatingAdmin}
-                            onClick={() => handleAdminApproveWithdrawal(wd)}
-                            style={styles.approveBtn}
-                          >
-                            Approve & Deduct
-                          </button>
-                          <button
-                            type="button"
-                            disabled={updatingAdmin}
-                            onClick={() => handleAdminRejectWithdrawal(wd)}
-                            style={styles.rejectBtn}
-                          >
-                            Reject
-                          </button>
-                        </div>
+
+                        <input
+                          type="text"
+                          placeholder="Rejection reason (e.g. Blockchain not working, Invalid address)"
+                          value={rejectReasonInputs[`wd_${wd.id}`] ?? ''}
+                          onChange={(e) =>
+                            setRejectReasonInputs((prev) => ({
+                              ...prev,
+                              [`wd_${wd.id}`]: e.target.value,
+                            }))
+                          }
+                          style={styles.input}
+                        />
                       </div>
                     );
                   })}
@@ -4734,15 +5643,22 @@ export default function App() {
                   <div style={styles.kicker}>CLOSED WITHDRAWAL HISTORY</div>
                   {closedWithdrawalsList.map((wd) => {
                     const wdSt = String(wd.status || '').toUpperCase();
+                    const wdReason = getItemRejectionReason(wd, `wd_${wd.id}`);
                     return (
                       <div key={wd.id} style={styles.orderRowCard}>
                         <div>
                           <strong>
-                            {Number(wd.amount || 0).toFixed(2)} USDT · {wd.user_name || wd.user_email || wd.user_id}
+                            {Number(wd.amount || 0).toFixed(2)} USDT ·{' '}
+                            {wd.user_name || wd.user_email || wd.user_id}
                           </strong>
                           <div style={styles.mutedText}>
                             BEP20: <span style={{ fontFamily: 'monospace' }}>{wd.bep20_address}</span>
                           </div>
+                          {wdSt === 'REJECTED' && wdReason && (
+                            <div style={{ color: '#fda4af', fontSize: '12px' }}>
+                              Reason: {wdReason}
+                            </div>
+                          )}
                         </div>
                         <span
                           style={{
@@ -4759,6 +5675,7 @@ export default function App() {
               )}
             </div>
 
+            {/* 4. KYC SECTION */}
             <div style={styles.card}>
               <div style={styles.cardHeaderRow}>
                 <div>
@@ -4783,65 +5700,80 @@ export default function App() {
               ) : (
                 <div style={styles.listStack}>
                   {pendingKycList.map((kycItem) => (
-                    <div key={kycItem.id} style={styles.adminItemCard}>
-                      <div>
-                        <strong>
-                          {kycItem.full_name || 'User'} · ID: {kycItem.id_number || '—'} (PENDING)
-                        </strong>
-                        <div style={styles.mutedText}>
-                          Email: {kycItem.user_email || kycItem.user_id}
+                    <div key={kycItem.id} style={styles.adminDetailCard}>
+                      <div style={styles.cardHeaderRow}>
+                        <div>
+                          <strong>
+                            {kycItem.full_name || 'User'} · ID: {kycItem.id_number || '—'} (PENDING)
+                          </strong>
+                          <div style={styles.mutedText}>
+                            Email: {kycItem.user_email || kycItem.user_id}
+                          </div>
+                          <div style={styles.orderActions}>
+                            {kycItem.front_id_url && (
+                              <a
+                                href={kycItem.front_id_url}
+                                target="_blank"
+                                rel="noreferrer"
+                                style={{ color: '#5eead4', fontSize: '12px' }}
+                              >
+                                Front ID
+                              </a>
+                            )}
+                            {kycItem.back_id_url && (
+                              <a
+                                href={kycItem.back_id_url}
+                                target="_blank"
+                                rel="noreferrer"
+                                style={{ color: '#5eead4', fontSize: '12px' }}
+                              >
+                                Back ID
+                              </a>
+                            )}
+                            {kycItem.selfie_url && (
+                              <a
+                                href={kycItem.selfie_url}
+                                target="_blank"
+                                rel="noreferrer"
+                                style={{ color: '#5eead4', fontSize: '12px' }}
+                              >
+                                Selfie
+                              </a>
+                            )}
+                          </div>
                         </div>
                         <div style={styles.orderActions}>
-                          {kycItem.front_id_url && (
-                            <a
-                              href={kycItem.front_id_url}
-                              target="_blank"
-                              rel="noreferrer"
-                              style={{ color: '#5eead4', fontSize: '12px' }}
-                            >
-                              Front ID
-                            </a>
-                          )}
-                          {kycItem.back_id_url && (
-                            <a
-                              href={kycItem.back_id_url}
-                              target="_blank"
-                              rel="noreferrer"
-                              style={{ color: '#5eead4', fontSize: '12px' }}
-                            >
-                              Back ID
-                            </a>
-                          )}
-                          {kycItem.selfie_url && (
-                            <a
-                              href={kycItem.selfie_url}
-                              target="_blank"
-                              rel="noreferrer"
-                              style={{ color: '#5eead4', fontSize: '12px' }}
-                            >
-                              Selfie
-                            </a>
-                          )}
+                          <button
+                            type="button"
+                            disabled={updatingAdmin}
+                            onClick={() => handleAdminKycAction(kycItem, 'APPROVED')}
+                            style={styles.approveBtn}
+                          >
+                            Approve KYC
+                          </button>
+                          <button
+                            type="button"
+                            disabled={updatingAdmin}
+                            onClick={() => handleAdminKycAction(kycItem, 'REJECTED')}
+                            style={styles.rejectBtn}
+                          >
+                            Reject
+                          </button>
                         </div>
                       </div>
-                      <div style={styles.orderActions}>
-                        <button
-                          type="button"
-                          disabled={updatingAdmin}
-                          onClick={() => handleAdminKycAction(kycItem, 'APPROVED')}
-                          style={styles.approveBtn}
-                        >
-                          Approve KYC
-                        </button>
-                        <button
-                          type="button"
-                          disabled={updatingAdmin}
-                          onClick={() => handleAdminKycAction(kycItem, 'REJECTED')}
-                          style={styles.rejectBtn}
-                        >
-                          Reject
-                        </button>
-                      </div>
+
+                      <input
+                        type="text"
+                        placeholder="Rejection reason (e.g. Duplicate account, Suspicious, Fake)"
+                        value={rejectReasonInputs[`kyc_${kycItem.id}`] ?? ''}
+                        onChange={(e) =>
+                          setRejectReasonInputs((prev) => ({
+                            ...prev,
+                            [`kyc_${kycItem.id}`]: e.target.value,
+                          }))
+                        }
+                        style={styles.input}
+                      />
                     </div>
                   ))}
                 </div>
@@ -4852,6 +5784,7 @@ export default function App() {
                   <div style={styles.kicker}>CLOSED KYC HISTORY</div>
                   {closedKycList.map((kycItem) => {
                     const kycSt = String(kycItem.status || '').toUpperCase();
+                    const kycReason = getItemRejectionReason(kycItem, `kyc_${kycItem.id}`);
                     return (
                       <div key={kycItem.id} style={styles.orderRowCard}>
                         <div>
@@ -4861,6 +5794,11 @@ export default function App() {
                           <div style={styles.mutedText}>
                             {kycItem.user_email || kycItem.user_id}
                           </div>
+                          {kycSt === 'REJECTED' && kycReason && (
+                            <div style={{ color: '#fda4af', fontSize: '12px' }}>
+                              Reason: {kycReason}
+                            </div>
+                          )}
                         </div>
                         <span
                           style={{
@@ -4877,6 +5815,7 @@ export default function App() {
               )}
             </div>
 
+            {/* 5. DEPOSITS SECTION */}
             <div style={styles.card}>
               <div style={styles.cardHeaderRow}>
                 <div>
@@ -4903,47 +5842,62 @@ export default function App() {
               ) : (
                 <div style={styles.listStack}>
                   {pendingDepositsList.map((dep) => (
-                    <div key={dep.id} style={styles.adminItemCard}>
-                      <div>
-                        <strong>
-                          {getDepositAmount(dep).toFixed(2)} USDT · PENDING
-                        </strong>
-                        <div style={styles.mutedText}>
-                          User: {dep.user_email || dep.user_name || dep.user_id || '—'} · Ref:{' '}
-                          {dep.tx_reference || dep.hash_id || '—'}
-                        </div>
-                        {dep.proof_url && (
-                          <div style={styles.helperText}>
-                            Proof:{' '}
-                            <a
-                              href={dep.proof_url}
-                              target="_blank"
-                              rel="noreferrer"
-                              style={{ color: '#5eead4' }}
-                            >
-                              Open receipt
-                            </a>
+                    <div key={dep.id} style={styles.adminDetailCard}>
+                      <div style={styles.cardHeaderRow}>
+                        <div>
+                          <strong>
+                            {getDepositAmount(dep).toFixed(2)} USDT · PENDING
+                          </strong>
+                          <div style={styles.mutedText}>
+                            User: {dep.user_email || dep.user_name || dep.user_id || '—'} · Ref:{' '}
+                            {dep.tx_reference || dep.hash_id || '—'}
                           </div>
-                        )}
+                          {dep.proof_url && (
+                            <div style={styles.helperText}>
+                              Proof:{' '}
+                              <a
+                                href={dep.proof_url}
+                                target="_blank"
+                                rel="noreferrer"
+                                style={{ color: '#5eead4' }}
+                              >
+                                Open receipt
+                              </a>
+                            </div>
+                          )}
+                        </div>
+                        <div style={styles.orderActions}>
+                          <button
+                            type="button"
+                            disabled={updatingAdmin}
+                            onClick={() => handleAdminDepositAction(dep, 'APPROVED')}
+                            style={styles.approveBtn}
+                          >
+                            Approve
+                          </button>
+                          <button
+                            type="button"
+                            disabled={updatingAdmin}
+                            onClick={() => handleAdminDepositAction(dep, 'REJECTED')}
+                            style={styles.rejectBtn}
+                          >
+                            Reject
+                          </button>
+                        </div>
                       </div>
-                      <div style={styles.orderActions}>
-                        <button
-                          type="button"
-                          disabled={updatingAdmin}
-                          onClick={() => handleAdminDepositAction(dep, 'APPROVED')}
-                          style={styles.approveBtn}
-                        >
-                          Approve
-                        </button>
-                        <button
-                          type="button"
-                          disabled={updatingAdmin}
-                          onClick={() => handleAdminDepositAction(dep, 'REJECTED')}
-                          style={styles.rejectBtn}
-                        >
-                          Reject
-                        </button>
-                      </div>
+
+                      <input
+                        type="text"
+                        placeholder="Rejection reason (e.g. Not received, Different quantity received)"
+                        value={rejectReasonInputs[`dep_${dep.id}`] ?? ''}
+                        onChange={(e) =>
+                          setRejectReasonInputs((prev) => ({
+                            ...prev,
+                            [`dep_${dep.id}`]: e.target.value,
+                          }))
+                        }
+                        style={styles.input}
+                      />
                     </div>
                   ))}
                 </div>
@@ -4956,6 +5910,7 @@ export default function App() {
                     const depStatus = String(
                       depositStatusOverrides[dep.id] || dep.status || ''
                     ).toUpperCase();
+                    const depReason = getItemRejectionReason(dep, `dep_${dep.id}`);
                     return (
                       <div key={dep.id} style={styles.orderRowCard}>
                         <div>
@@ -4966,6 +5921,11 @@ export default function App() {
                           <div style={styles.mutedText}>
                             Ref: {dep.tx_reference || dep.hash_id || '—'}
                           </div>
+                          {depStatus === 'REJECTED' && depReason && (
+                            <div style={{ color: '#fda4af', fontSize: '12px' }}>
+                              Reason: {depReason}
+                            </div>
+                          )}
                         </div>
                         <span
                           style={{
@@ -4979,253 +5939,6 @@ export default function App() {
                     );
                   })}
                 </div>
-              )}
-            </div>
-
-            <div style={styles.card}>
-              <div style={styles.cardHeaderRow}>
-                <div>
-                  <div style={styles.kicker}>ACTIVE TRADES & DISPUTES</div>
-                  <h3 style={styles.cardTitle}>
-                    Open / Active Trades ({activeAdminTradesList.length})
-                  </h3>
-                </div>
-                {closedAdminTradesList.length > 0 && (
-                  <button
-                    type="button"
-                    onClick={() => setShowTradeHistory((prev) => !prev)}
-                    style={styles.secondaryBtn}
-                  >
-                    {showTradeHistory
-                      ? 'Hide History'
-                      : `History (${closedAdminTradesList.length})`}
-                  </button>
-                )}
-              </div>
-
-              {activeAdminTradesList.length === 0 ? (
-                <p style={styles.mutedText}>No active matched trades right now.</p>
-              ) : (
-                <div style={styles.listStack}>
-                  {activeAdminTradesList.map((tItem) => (
-                    <div key={tItem.id} style={styles.adminDetailCard}>
-                      <div style={styles.cardHeaderRow}>
-                        <div>
-                          <strong>
-                            {tItem.pair} · {Number(tItem.quantity || 0)} coins ({tItem.status})
-                          </strong>
-                          <div style={styles.mutedText}>
-                            Total: {Number(tItem.total_usdt || 0).toFixed(2)} USDT · Buyer:{' '}
-                            {tItem.buyer_email || tItem.buyer_id || '—'} · Seller:{' '}
-                            {tItem.seller_email || tItem.seller_id || '—'}
-                          </div>
-                        </div>
-                        <div style={styles.orderActions}>
-                          <button
-                            type="button"
-                            disabled={updatingAdmin}
-                            onClick={() => handleAdminResolveTrade(tItem, 'COMPLETED')}
-                            style={styles.approveBtn}
-                          >
-                            Release & Complete
-                          </button>
-                          <button
-                            type="button"
-                            disabled={updatingAdmin}
-                            onClick={() => handleAdminResolveTrade(tItem, 'CANCELLED')}
-                            style={styles.rejectBtn}
-                          >
-                            Cancel / Refund
-                          </button>
-                        </div>
-                      </div>
-
-                      <div style={styles.summaryBox}>
-                        <div style={styles.kicker}>TRANSACTION HASH (BLOCKCHAIN CHECK)</div>
-                        {tItem.tx_hash ? (
-                          <div style={styles.hashRow}>
-                            <span style={styles.monoText}>{tItem.tx_hash}</span>
-                            <button
-                              type="button"
-                              onClick={() =>
-                                handleCopyText(tItem.tx_hash, 'Transaction Hash')
-                              }
-                              style={styles.takeBtn}
-                            >
-                              Copy Hash
-                            </button>
-                          </div>
-                        ) : (
-                          <span style={styles.mutedText}>No transaction hash provided yet.</span>
-                        )}
-                      </div>
-
-                      <div style={styles.summaryBox}>
-                        <div style={styles.kicker}>DISPUTE REASON (BUYER)</div>
-                        <div style={{ fontSize: '13px', color: '#fda4af' }}>
-                          {tItem.dispute_reason || 'No dispute reason recorded.'}
-                        </div>
-                      </div>
-
-                      <div style={styles.summaryBox}>
-                        <div style={styles.kicker}>SELLER RESPONSE / DETAILS</div>
-                        <div style={{ fontSize: '13px', color: '#e2e8f0' }}>
-                          {tItem.seller_dispute_response ||
-                            'Seller has not submitted dispute details yet.'}
-                        </div>
-                      </div>
-
-                      {tItem.proof_url && (
-                        <a
-                          href={tItem.proof_url}
-                          target="_blank"
-                          rel="noreferrer"
-                          style={{ color: '#5eead4', fontSize: '12px', fontWeight: 600 }}
-                        >
-                          Open screenshot proof →
-                        </a>
-                      )}
-                    </div>
-                  ))}
-                </div>
-              )}
-
-              {showTradeHistory && closedAdminTradesList.length > 0 && (
-                <div style={styles.listStack}>
-                  <div style={styles.kicker}>CLOSED TRADES HISTORY</div>
-                  {closedAdminTradesList.map((tItem) => {
-                    const trSt = String(tItem.status || '').toUpperCase();
-                    return (
-                      <div key={tItem.id} style={styles.orderRowCard}>
-                        <div>
-                          <strong>
-                            {tItem.pair} · {Number(tItem.quantity || 0)} coins
-                          </strong>
-                          <div style={styles.mutedText}>
-                            Total: {Number(tItem.total_usdt || 0).toFixed(2)} USDT
-                          </div>
-                        </div>
-                        <span
-                          style={{
-                            ...styles.statusPill,
-                            ...(trSt === 'CANCELLED' ? styles.disputeBadge : {}),
-                          }}
-                        >
-                          {trSt}
-                        </span>
-                      </div>
-                    );
-                  })}
-                </div>
-              )}
-            </div>
-
-            <div style={styles.takeOrderCard}>
-              <div style={styles.cardHeaderRow}>
-                <div>
-                  <div style={styles.kicker}>RESOLVED DISPUTES ARCHIVE</div>
-                  <h3 style={styles.cardTitle}>
-                    Dispute History ({resolvedDisputesHistoryList.length})
-                  </h3>
-                </div>
-                <button
-                  type="button"
-                  onClick={() => setShowDisputeHistory((prev) => !prev)}
-                  style={styles.secondaryBtn}
-                >
-                  {showDisputeHistory ? 'Hide Disputes' : 'Show Disputes'}
-                </button>
-              </div>
-
-              {showDisputeHistory && (
-                <>
-                  {resolvedDisputesHistoryList.length === 0 ? (
-                    <p style={styles.mutedText}>
-                      No resolved disputes yet. Once you decide a disputed trade (Complete or
-                      Cancel), its full record and details will appear here.
-                    </p>
-                  ) : (
-                    <div style={styles.listStack}>
-                      {resolvedDisputesHistoryList.map((dItem) => {
-                        const dSt = String(dItem.status || '').toUpperCase();
-                        return (
-                          <div key={`dispute_hist_${dItem.id}`} style={styles.adminDetailCard}>
-                            <div style={styles.cardHeaderRow}>
-                              <div>
-                                <strong>
-                                  {dItem.pair} · {Number(dItem.quantity || 0)} coins ·{' '}
-                                  {Number(dItem.total_usdt || 0).toFixed(2)} USDT
-                                </strong>
-                                <div style={styles.mutedText}>
-                                  Buyer: {dItem.buyer_email || dItem.buyer_id || '—'} · Seller:{' '}
-                                  {dItem.seller_email || dItem.seller_id || '—'}
-                                </div>
-                                {dItem.updated_at && (
-                                  <div style={styles.helperText}>
-                                    Decided At: {new Date(dItem.updated_at).toLocaleString()}
-                                  </div>
-                                )}
-                              </div>
-                              <span
-                                style={{
-                                  ...styles.statusPill,
-                                  ...(dSt === 'CANCELLED' ? styles.disputeBadge : {}),
-                                }}
-                              >
-                                DECISION: {dSt}
-                              </span>
-                            </div>
-
-                            <div style={styles.summaryBox}>
-                              <div style={styles.kicker}>BUYER DISPUTE REASON</div>
-                              <div style={{ fontSize: '13px', color: '#fda4af' }}>
-                                {dItem.dispute_reason || '—'}
-                              </div>
-                            </div>
-
-                            <div style={styles.summaryBox}>
-                              <div style={styles.kicker}>SELLER DISPUTE RESPONSE / DETAILS</div>
-                              <div style={{ fontSize: '13px', color: '#e2e8f0' }}>
-                                {dItem.seller_dispute_response || 'No seller response recorded.'}
-                              </div>
-                            </div>
-
-                            <div style={styles.summaryBox}>
-                              <div style={styles.kicker}>TRANSACTION HASH</div>
-                              {dItem.tx_hash ? (
-                                <div style={styles.hashRow}>
-                                  <span style={styles.monoText}>{dItem.tx_hash}</span>
-                                  <button
-                                    type="button"
-                                    onClick={() =>
-                                      handleCopyText(dItem.tx_hash, 'Transaction Hash')
-                                    }
-                                    style={styles.secondaryBtn}
-                                  >
-                                    Copy Hash
-                                  </button>
-                                </div>
-                              ) : (
-                                <span style={styles.mutedText}>—</span>
-                              )}
-                            </div>
-
-                            {dItem.proof_url && (
-                              <a
-                                href={dItem.proof_url}
-                                target="_blank"
-                                rel="noreferrer"
-                                style={{ color: '#5eead4', fontSize: '12px', fontWeight: 600 }}
-                              >
-                                Open proof screenshot →
-                              </a>
-                            )}
-                          </div>
-                        );
-                      })}
-                    </div>
-                  )}
-                </>
               )}
             </div>
 
