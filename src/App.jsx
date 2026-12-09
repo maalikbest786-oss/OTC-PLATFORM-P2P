@@ -9,6 +9,8 @@ const KYC_BUCKET = 'kyc-documents';
 const DEPOSIT_ADDRESS = '0xD54f0CA87eCf1bd87aF4A26551dd88fB1c130f7D';
 const ADMIN_EMAIL = 'wellwisher1413@gmail.com';
 const EMAIL_FUNCTION_NAME = 'send-p2p-notification';
+const APK_DOWNLOAD_HREF = '/otc-trading.apk';
+const APK_DOWNLOAD_FILENAME = 'OTC-Trading.apk';
 
 const TWO_HOURS_MS = 2 * 60 * 60 * 1000;
 const MAX_DISPUTES_BEFORE_SUSPEND = 3;
@@ -564,8 +566,6 @@ export default function App() {
       : null;
   }, [userDeposits]);
 
-  // صرف تب دکھائیں جب سب سے تازہ ترین withdrawal واقعی REJECTED ہو؛
-  // نئی withdrawal لگ کر APPROVED یا COMPLETED ہو جائے تو یہ خود بخود null ہو جائے گا۔
   const latestRejectedWithdrawal = useMemo(() => {
     if (!Array.isArray(userWithdrawals) || userWithdrawals.length === 0) return null;
     const newestWithdrawal = userWithdrawals[0];
@@ -614,7 +614,6 @@ export default function App() {
     return parseTimestampMs(profileRecord?.suspended_until);
   }, [session?.user?.id, liftedUserIds, profileRecord]);
 
-  // Trading suspension flag (locks placing/taking orders only; deposits & withdrawals remain open)
   const isTradeSuspended = !isAdmin && (suspendedUntilMs > nowMs || isDisputeSuspended);
 
   const tradeTotal = useMemo(() => {
@@ -2152,7 +2151,6 @@ export default function App() {
     }
   }
 
-  // Withdrawals stay open during trading suspensions; only active trades lock withdrawal
   async function handleRequestWithdrawal(e) {
     e.preventDefault();
     if (!session?.user?.id || !session?.user?.email) {
@@ -3745,6 +3743,13 @@ export default function App() {
                     KYC: {kycStatusUpper || 'REQUIRED'}
                   </button>
                 )}
+                <a
+                  href={APK_DOWNLOAD_HREF}
+                  download={APK_DOWNLOAD_FILENAME}
+                  style={styles.downloadAppBtn}
+                >
+                  Download App (APK)
+                </a>
                 <button type="button" onClick={handleSignOut} style={styles.secondaryBtn}>
                   Sign Out
                 </button>
@@ -3786,6 +3791,13 @@ export default function App() {
                 >
                   Customer Service
                 </button>
+                <a
+                  href={APK_DOWNLOAD_HREF}
+                  download={APK_DOWNLOAD_FILENAME}
+                  style={styles.downloadAppBtn}
+                >
+                  Download App (APK)
+                </a>
               </div>
 
               {authMode === 'password' ? (
@@ -4977,9 +4989,18 @@ export default function App() {
                     />
                   </label>
 
-                  <button type="submit" disabled={savingProfile} style={styles.primaryBtn}>
-                    {savingProfile ? 'Saving profile...' : 'Save Profile'}
-                  </button>
+                  <div style={styles.orderActions}>
+                    <button type="submit" disabled={savingProfile} style={styles.primaryBtn}>
+                      {savingProfile ? 'Saving profile...' : 'Save Profile'}
+                    </button>
+                    <a
+                      href={APK_DOWNLOAD_HREF}
+                      download={APK_DOWNLOAD_FILENAME}
+                      style={styles.downloadAppBtn}
+                    >
+                      Download Android App (APK)
+                    </a>
+                  </div>
                 </form>
 
                 {latestRejectedWithdrawal && (
@@ -6616,6 +6637,19 @@ const styles = {
     cursor: 'pointer',
     alignSelf: 'flex-start',
   },
+  downloadAppBtn: {
+    padding: '8px 12px',
+    borderRadius: '8px',
+    border: '1px solid #2dd4bf',
+    backgroundColor: '#122c2b',
+    color: '#5eead4',
+    fontSize: '12px',
+    fontWeight: 700,
+    textDecoration: 'none',
+    display: 'inline-flex',
+    alignItems: 'center',
+    cursor: 'pointer',
+  },
   takeBtn: {
     padding: '7px 12px',
     borderRadius: '8px',
@@ -6779,4 +6813,3 @@ const styles = {
     border: '1px solid #6b222c',
   },
 };
-
