@@ -27,6 +27,8 @@ const DEFAULT_FEE_TYPE = 'PERCENTAGE';
 const DEFAULT_FEE_VALUE = 1.0;
 const DEFAULT_FEE_MODE = 'SPLIT_50_50';
 const DEFAULT_WITHDRAW_FEE_USDT = 0.1;
+const DEFAULT_SUPPORT_LINK = 'https://t.me/';
+const DEFAULT_SUPPORT_LABEL = 'Customer Service (Telegram / WhatsApp / Discord)';
 
 function generateUuid() {
   if (typeof crypto !== 'undefined' && typeof crypto.randomUUID === 'function') {
@@ -316,6 +318,36 @@ async function sendEmailNotification(toEmail, subject, message) {
 
 export default function App() {
   const [activeTab, setActiveTab] = useState('order_book');
+  const [showSupportBox, setShowSupportBox] = useState(false);
+
+  const [supportLink, setSupportLink] = useState(() => {
+    try {
+      const saved = localStorage.getItem('px_support_link_v1');
+      return saved && saved.trim() ? saved.trim() : DEFAULT_SUPPORT_LINK;
+    } catch {
+      return DEFAULT_SUPPORT_LINK;
+    }
+  });
+  const [supportLabel, setSupportLabel] = useState(() => {
+    try {
+      const saved = localStorage.getItem('px_support_label_v1');
+      return saved && saved.trim() ? saved.trim() : DEFAULT_SUPPORT_LABEL;
+    } catch {
+      return DEFAULT_SUPPORT_LABEL;
+    }
+  });
+  const [supportLinkInput, setSupportLinkInput] = useState(() => supportLink);
+  const [supportLabelInput, setSupportLabelInput] = useState(() => supportLabel);
+
+  const [warningAdjByUserId, setWarningAdjByUserId] = useState(() => {
+    try {
+      const saved = localStorage.getItem('px_warning_adj_v1');
+      return saved ? JSON.parse(saved) : {};
+    } catch {
+      return {};
+    }
+  });
+
   const [pairs, setPairs] = useState(() => {
     try {
       const saved = localStorage.getItem('px_pairs_v1');
@@ -408,6 +440,7 @@ export default function App() {
   const [allPairsOrdersCount, setAllPairsOrdersCount] = useState({});
   const [kycNameByUserId, setKycNameByUserId] = useState({});
   const [userNameById, setUserNameById] = useState({});
+  const [rawDisputeCountById, setRawDisputeCountById] = useState({});
   const [userStatsById, setUserStatsById] = useState({});
   const [trades, setTrades] = useState([]);
   const [allTradesAdmin, setAllTradesAdmin] = useState([]);
@@ -446,6 +479,8 @@ export default function App() {
   const [tradeHashInputs, setTradeHashInputs] = useState({});
   const [tradeProofFiles, setTradeProofFiles] = useState({});
   const [disputeReasonInputs, setDisputeReasonInputs] = useState({});
+  const [sellerDisputeReplyInputs, setSellerDisputeReplyInputs] = useState({});
+  const [sellerDisputeHashInputs, setSellerDisputeHashInputs] = useState({});
   const [submittingTradeAction, setSubmittingTradeAction] = useState(null);
   const [autoCompletingIds, setAutoCompletingIds] = useState({});
 
@@ -467,11 +502,23 @@ export default function App() {
 
   const currentUserStats = useMemo(() => {
     const uid = session?.user?.id;
-    if (!uid || !userStatsById[uid]) {
+    if (!uid) {
       return { total: 0, completed: 0, disputes: 0, rate: 100 };
     }
-    return userStatsById[uid];
-  }, [session?.user?.id, userStatsById]);
+    const base = userStatsById[uid] || {
+      total: 0,
+      completed: 0,
+      disputes: 0,
+      rate: 100,
+    };
+    const rawDisp = rawDisputeCountById[uid] ?? base.disputes;
+    const adj = Number(warningAdjByUserId[uid] || 0);
+    const effectiveDisputes = Math.max(0, rawDisp + adj);
+    return {
+      ...base,
+      disputes: effectiveDisputes,
+    };
+  }, [session?.user?.id, userStatsById, rawDisputeCountById, warningAdjByUserId]);
 
   const isDisputeSuspended = useMemo(() => {
     if (isAdmin) return false;
@@ -639,14 +686,34 @@ export default function App() {
 
   const appealedUsersList = useMemo(
     () =>
-      usersList.filter(
-        (u) =>
+      usersList.filter((u) => {
+        const rawDisp = rawDisputeCountById[u.id] || 0;
+        const adj = Number(warningAdjByUserId[u.id] || 0);
+        const effDisp = Math.max(0, rawDisp + adj);
+        return (
           Boolean(u.last_appeal_message) ||
           Boolean(u.is_suspended) ||
-          (userStatsById[u.id]?.disputes || 0) >= MAX_DISPUTES_BEFORE_SUSPEND
-      ),
-    [usersList, userStatsById]
+          effDisp >= MAX_DISPUTES_BEFORE_SUSPEND ||
+          effDisp > 0
+        );
+      }),
+    [usersList, rawDisputeCountById, warningAdjByUserId]
   );
+
+  useEffect(() => {
+    try {
+      localStorage.setItem('px_support_link_v1', supportLink);
+      localStorage.setItem('px_support_label_v1', supportLabel);
+    } catch {}
+    setSupportLinkInput(supportLink);
+    setSupportLabelInput(supportLabel);
+  }, [supportLink, supportLabel]);
+
+  useEffect(() => {
+    try {
+      localStorage.setItem('px_warning_adj_v1', JSON.stringify(warningAdjByUserId));
+    } catch {}
+  }, [warningAdjByUserId]);
 
   useEffect(() => {
     if (selectedOrderToTake && takeOrderBoxRef.current) {
@@ -823,10 +890,45 @@ export default function App() {
   }
 
   function getUserCompletionStats(userId) {
-    if (!userId || !userStatsById[userId]) {
+    if (!userId) {
       return { total: 0, completed: 0, disputes: 0, rate: 100 };
     }
-    return userStatsById[userId];
+    const base = userStatsById[userId] || {
+      total: 0,
+      completed: 0,
+      disputes: 0,
+      rate: 100,
+    };
+    const rawDisp = rawDisputeCountById[userId] ?? base.disputes;
+    const adj = Number(warningAdjByUserId[userId] || 0);
+    return {
+      ...base,
+      disputes: Math.max(0, rawDisp + adj),
+    };
+  }
+
+  function handleAdminSaveSupportSettings(e) {
+    e.preventDefault();
+    if (!isAdmin) return;
+    const cleanLink = supportLinkInput.trim();
+    const cleanLabel = supportLabelInput.trim() || DEFAULT_SUPPORT_LABEL;
+
+    if (!cleanLink || !/^https?:\/\//i.test(cleanLink)) {
+      triggerAlert(
+        'error',
+        'Invalid Support Link',
+        'Enter a valid link starting with https:// (for Telegram, WhatsApp, or Discord).'
+      );
+      return;
+    }
+
+    setSupportLink(cleanLink);
+    setSupportLabel(cleanLabel);
+    triggerAlert(
+      'success',
+      'Customer Service Updated',
+      'Customer service link and title saved for users.'
+    );
   }
 
   function handleAdminAddPair(e) {
@@ -1068,6 +1170,7 @@ export default function App() {
     try {
       const kycMap = {};
       const usersMap = {};
+      const rawDispMap = {};
       const statsMap = {};
 
       const { data: approvedKycRows } = await supabase
@@ -1128,15 +1231,17 @@ export default function App() {
           if (isDisputed) {
             const targetDisputeUser =
               t.dispute_against_user_id || t.seller_id || t.buyer_id;
-            const dEntry = ensureStats(targetDisputeUser);
-            if (dEntry) {
-              dEntry.disputes += 1;
+            if (targetDisputeUser) {
+              rawDispMap[targetDisputeUser] = (rawDispMap[targetDisputeUser] || 0) + 1;
             }
           }
         });
 
         Object.keys(statsMap).forEach((uid) => {
           const s = statsMap[uid];
+          const rawD = rawDispMap[uid] || 0;
+          const adjD = Number(warningAdjByUserId[uid] || 0);
+          s.disputes = Math.max(0, rawD + adjD);
           s.rate =
             s.total > 0 ? Math.round((s.completed / s.total) * 100) : 100;
         });
@@ -1144,6 +1249,7 @@ export default function App() {
 
       setKycNameByUserId(kycMap);
       setUserNameById(usersMap);
+      setRawDisputeCountById(rawDispMap);
       setUserStatsById(statsMap);
 
       const { data: allOpenOrders, error: ordersError } = await supabase
@@ -1207,10 +1313,13 @@ export default function App() {
           session.user.email
         );
 
-        const userDisputesCount = statsMap[session.user.id]?.disputes || 0;
+        const rawUserDisputes = rawDispMap[session.user.id] || 0;
+        const adjUserDisputes = Number(warningAdjByUserId[session.user.id] || 0);
+        const effUserDisputes = Math.max(0, rawUserDisputes + adjUserDisputes);
+
         if (
           !isCurrentAdmin &&
-          userDisputesCount >= MAX_DISPUTES_BEFORE_SUSPEND &&
+          effUserDisputes >= MAX_DISPUTES_BEFORE_SUSPEND &&
           userProfile?.id &&
           !userProfile?.is_suspended
         ) {
@@ -1233,7 +1342,7 @@ export default function App() {
             ...userProfile,
             is_suspended:
               Boolean(userProfile.is_suspended) ||
-              userDisputesCount >= MAX_DISPUTES_BEFORE_SUSPEND,
+              effUserDisputes >= MAX_DISPUTES_BEFORE_SUSPEND,
           });
           setProfileNameInput(
             latestKyc?.full_name ||
@@ -1286,12 +1395,22 @@ export default function App() {
         setTrades(combinedList);
 
         const nextHashes = {};
+        const nextSellerReplies = {};
+        const nextSellerDisputeHashes = {};
         if (Array.isArray(matchedTrades)) {
           matchedTrades.forEach((t) => {
-            if (t.tx_hash) nextHashes[t.id] = t.tx_hash;
+            if (t.tx_hash) {
+              nextHashes[t.id] = t.tx_hash;
+              nextSellerDisputeHashes[t.id] = t.tx_hash;
+            }
+            if (t.seller_dispute_response) {
+              nextSellerReplies[t.id] = t.seller_dispute_response;
+            }
           });
         }
         setTradeHashInputs((prev) => ({ ...nextHashes, ...prev }));
+        setSellerDisputeReplyInputs((prev) => ({ ...nextSellerReplies, ...prev }));
+        setSellerDisputeHashInputs((prev) => ({ ...nextSellerDisputeHashes, ...prev }));
 
         if (isCurrentAdmin) {
           const { data: depRows } = await supabase
@@ -1420,7 +1539,7 @@ export default function App() {
       triggerAlert(
         'error',
         'Dispute Reason Required',
-        'Please describe the transfer/hash issue before raising a dispute.'
+        'Please enter clear details and reasons for why you are applying this dispute.'
       );
       return;
     }
@@ -1438,7 +1557,7 @@ export default function App() {
       });
 
       const counterpartDisputes =
-        (counterpartId ? userStatsById[counterpartId]?.disputes || 0 : 0) + 1;
+        (counterpartId ? getUserCompletionStats(counterpartId).disputes : 0) + 1;
       if (counterpartId && counterpartDisputes >= MAX_DISPUTES_BEFORE_SUSPEND) {
         const cpProfile = await fetchUserBalanceRecord(counterpartId, null);
         if (cpProfile?.id) {
@@ -1449,21 +1568,97 @@ export default function App() {
         }
       }
 
+      if (tr.seller_email) {
+        await sendEmailNotification(
+          tr.seller_email,
+          `Dispute Raised on Trade (${tr.pair || 'OTC'}) — Submit Your Details`,
+          `Buyer raised a dispute on ${tr.pair || ''} (${Number(
+            tr.quantity || 0
+          )} coins). Reason: "${reason}". Please open Active Trades and submit your response and transaction hash.`
+        );
+      }
+
       await sendEmailNotification(
         ADMIN_EMAIL,
         `Trade Disputed by Buyer (${tr.pair || 'OTC'})`,
-        `Buyer raised dispute on trade ${tr.id} (${tr.pair || ''}). Reason: "${reason}".`
+        `Buyer raised dispute on trade ${tr.id} (${tr.pair || ''}). Reason: "${reason}". Tx Hash: ${
+          tr.tx_hash || 'N/A'
+        }`
       );
 
       setDisputeReasonInputs((prev) => ({ ...prev, [tr.id]: '' }));
       triggerAlert(
         'success',
-        'Dispute Raised',
-        'Dispute submitted to Admin for review.'
+        'Dispute Submitted',
+        'Dispute reason submitted. Seller has been prompted to submit their response and transaction hash.'
       );
       await loadExchangeData({ notifyOnChange: false });
     } catch (err) {
       triggerAlert('error', 'Dispute Failed', err?.message || 'Failed to raise dispute.');
+    } finally {
+      setSubmittingTradeAction(null);
+    }
+  }
+
+  async function handleSellerSubmitDisputeDetails(tr) {
+    if (!session?.user?.id || !isKycApproved) return;
+    if (tr.seller_id !== session.user.id) return;
+
+    const replyText = (sellerDisputeReplyInputs[tr.id] || '').trim();
+    const hashText = (
+      sellerDisputeHashInputs[tr.id] ||
+      tradeHashInputs[tr.id] ||
+      tr.tx_hash ||
+      ''
+    ).trim();
+
+    if (!replyText) {
+      triggerAlert(
+        'error',
+        'Seller Details Required',
+        'Please enter your explanation/details regarding this dispute.'
+      );
+      return;
+    }
+
+    if (!hashText) {
+      triggerAlert(
+        'error',
+        'Transaction Hash Required',
+        'Please enter the Transaction Hash so Admin can verify it on the blockchain.'
+      );
+      return;
+    }
+
+    setSubmittingTradeAction(tr.id);
+    try {
+      await updateWithFallback('trades', 'id', tr.id, {
+        seller_dispute_response: replyText,
+        seller_dispute_responded_at: new Date().toISOString(),
+        tx_hash: hashText,
+        updated_at: new Date().toISOString(),
+      });
+
+      setTradeHashInputs((prev) => ({ ...prev, [tr.id]: hashText }));
+
+      await sendEmailNotification(
+        ADMIN_EMAIL,
+        `Seller Dispute Details Submitted (${tr.pair || 'OTC'})`,
+        `Seller submitted dispute response on trade ${tr.id}: "${replyText}" | Tx Hash: ${hashText}`
+      );
+
+      triggerAlert(
+        'success',
+        'Details & Hash Saved',
+        'Your dispute details and transaction hash are now visible to Admin.'
+      );
+      await loadExchangeData({ notifyOnChange: false });
+    } catch (err) {
+      triggerAlert(
+        'error',
+        'Submission Failed',
+        err?.message || 'Failed to save seller dispute details.'
+      );
     } finally {
       setSubmittingTradeAction(null);
     }
@@ -1517,11 +1712,88 @@ export default function App() {
     }
   }
 
-  async function handleAdminReinstateUser(userRow) {
+  async function handleAdminAdjustWarnings(userRow, mode = 'MINUS_ONE') {
     if (!isAdmin || !userRow?.id) return;
+    const uid = userRow.id;
+    const currentDisp = getUserCompletionStats(uid).disputes;
+    const rawDisp = rawDisputeCountById[uid] || 0;
+    const currentAdj = Number(warningAdjByUserId[uid] || 0);
+
+    let nextAdj = currentAdj;
+    if (mode === 'MINUS_ONE') {
+      if (currentDisp <= 0) {
+        triggerAlert('success', 'Already 0 Warnings', 'Warnings/disputes count is already 0.');
+        return;
+      }
+      nextAdj = currentAdj - 1;
+    } else if (mode === 'RESET_ZERO') {
+      nextAdj = -rawDisp;
+    }
+
+    const nextEffectiveWarnings = Math.max(0, rawDisp + nextAdj);
+    const shouldLiftSuspension = nextEffectiveWarnings < MAX_DISPUTES_BEFORE_SUSPEND;
+
     setUpdatingAdmin(true);
     try {
-      await updateWithFallback('app_users', 'id', userRow.id, {
+      setWarningAdjByUserId((prev) => ({
+        ...prev,
+        [uid]: nextAdj,
+      }));
+
+      await updateWithFallback('app_users', 'id', uid, {
+        ...(shouldLiftSuspension
+          ? {
+              is_suspended: false,
+              suspended_by_disputes: false,
+              suspended_until: null,
+              appeal_status: 'WARNINGS_REDUCED_BY_ADMIN',
+            }
+          : {}),
+      });
+
+      if (userRow.email) {
+        await sendEmailNotification(
+          userRow.email,
+          'Account Warnings Updated by Admin',
+          `Admin updated your warnings/disputes count to ${nextEffectiveWarnings}/${MAX_DISPUTES_BEFORE_SUSPEND}.`
+        );
+      }
+
+      triggerAlert(
+        'success',
+        'Warnings Updated',
+        `Warnings/disputes reduced to ${nextEffectiveWarnings}/${MAX_DISPUTES_BEFORE_SUSPEND}${
+          shouldLiftSuspension ? ' and suspension lifted.' : '.'
+        }`
+      );
+      await loadExchangeData({ notifyOnChange: false });
+    } catch (err) {
+      triggerAlert('error', 'Update Failed', err?.message || 'Failed to update warnings.');
+    } finally {
+      setUpdatingAdmin(false);
+    }
+  }
+
+  async function handleAdminReinstateUser(userRow) {
+    if (!isAdmin || !userRow?.id) return;
+    const uid = userRow.id;
+    const rawDisp = rawDisputeCountById[uid] || 0;
+    const currentAdj = Number(warningAdjByUserId[uid] || 0);
+    const currentEff = Math.max(0, rawDisp + currentAdj);
+
+    const safeAdj =
+      currentEff >= MAX_DISPUTES_BEFORE_SUSPEND
+        ? currentAdj - (currentEff - (MAX_DISPUTES_BEFORE_SUSPEND - 1))
+        : currentAdj;
+
+    setUpdatingAdmin(true);
+    try {
+      setWarningAdjByUserId((prev) => ({
+        ...prev,
+        [uid]: safeAdj,
+      }));
+
+      await updateWithFallback('app_users', 'id', uid, {
         is_suspended: false,
         suspended_by_disputes: false,
         suspended_until: null,
@@ -1625,7 +1897,7 @@ export default function App() {
         'error',
         'Account Suspended',
         isDisputeSuspended
-          ? `Account suspended after ${currentUserStats.disputes} disputes. Submit your Last Appeal in Profile.`
+          ? `Account suspended after ${currentUserStats.disputes} disputes. Submit your Last Appeal in Profile or contact Customer Service.`
           : `Account is suspended. Remaining: ${formatRemainingTime(
               suspendedUntilMs - Date.now()
             )}.`
@@ -2119,7 +2391,7 @@ export default function App() {
         'error',
         'Account Suspended',
         isDisputeSuspended
-          ? `Account suspended after ${currentUserStats.disputes} disputes. Submit your Last Appeal in Profile.`
+          ? `Account suspended after ${currentUserStats.disputes} disputes. Submit your Last Appeal in Profile or contact Customer Service.`
           : `Account is suspended. Remaining: ${formatRemainingTime(
               suspendedUntilMs - Date.now()
             )}.`
@@ -2227,7 +2499,7 @@ export default function App() {
         'error',
         'Account Suspended',
         isDisputeSuspended
-          ? `Account suspended after ${currentUserStats.disputes} disputes. Submit your Last Appeal in Profile.`
+          ? `Account suspended after ${currentUserStats.disputes} disputes. Submit your Last Appeal in Profile or contact Customer Service.`
           : `Account is suspended. Remaining: ${formatRemainingTime(
               suspendedUntilMs - Date.now()
             )}.`
@@ -2530,12 +2802,16 @@ export default function App() {
     }
   }
 
-  async function handleCopyAddress(address) {
+  async function handleCopyText(textToCopy, label = 'Copied') {
+    if (!textToCopy) {
+      triggerAlert('error', 'Nothing to Copy', 'No value available to copy.');
+      return;
+    }
     try {
-      await navigator.clipboard.writeText(address);
-      triggerAlert('success', 'Copied', 'Wallet address copied.');
+      await navigator.clipboard.writeText(String(textToCopy));
+      triggerAlert('success', label, `${label} copied to clipboard.`);
     } catch {
-      triggerAlert('error', 'Copy Failed', 'Could not copy address automatically.');
+      triggerAlert('error', 'Copy Failed', 'Could not copy automatically.');
     }
   }
 
@@ -2942,11 +3218,20 @@ export default function App() {
             <>
               <span style={styles.authEmail}>
                 {profileNameInput || session.user.email} ({session.user.email}){' '}
-                · Completion: <strong>{currentUserStats.rate}%</strong> · Disputes:{' '}
-                <strong>{currentUserStats.disputes}/{MAX_DISPUTES_BEFORE_SUSPEND}</strong>{' '}
+                · Completion: <strong>{currentUserStats.rate}%</strong> · Warnings/Disputes:{' '}
+                <strong>
+                  {currentUserStats.disputes}/{MAX_DISPUTES_BEFORE_SUSPEND}
+                </strong>{' '}
                 {isAdmin ? '· ADMIN' : ''}
               </span>
               <div style={styles.orderActions}>
+                <button
+                  type="button"
+                  onClick={() => setShowSupportBox((prev) => !prev)}
+                  style={styles.secondaryBtn}
+                >
+                  Customer Service
+                </button>
                 <button
                   type="button"
                   onClick={() => setShowSetPasswordModal(true)}
@@ -2996,6 +3281,13 @@ export default function App() {
                   }}
                 >
                   Email Link Signup
+                </button>
+                <button
+                  type="button"
+                  onClick={() => setShowSupportBox((prev) => !prev)}
+                  style={styles.modePill}
+                >
+                  Customer Service
                 </button>
               </div>
 
@@ -3055,13 +3347,64 @@ export default function App() {
           )}
         </div>
 
+        {showSupportBox && (
+          <div style={styles.takeOrderCard}>
+            <div style={styles.cardHeaderRow}>
+              <div>
+                <div style={styles.kicker}>DIRECT SUPPORT / HELP DESK</div>
+                <h3 style={styles.cardTitle}>{supportLabel}</h3>
+                <p style={styles.mutedText}>
+                  Click below to contact Admin on Telegram, WhatsApp, or Discord for disputes,
+                  suspensions, or account help.
+                </p>
+              </div>
+              <button
+                type="button"
+                onClick={() => setShowSupportBox(false)}
+                style={styles.secondaryBtn}
+              >
+                Close
+              </button>
+            </div>
+            <div style={styles.hashRow}>
+              <span style={styles.monoText}>{supportLink}</span>
+              <div style={styles.orderActions}>
+                <a
+                  href={supportLink}
+                  target="_blank"
+                  rel="noreferrer"
+                  style={styles.approveLinkBtn}
+                >
+                  Chat with Customer Service →
+                </a>
+                <button
+                  type="button"
+                  onClick={() => handleCopyText(supportLink, 'Support Link')}
+                  style={styles.secondaryBtn}
+                >
+                  Copy Link
+                </button>
+              </div>
+            </div>
+          </div>
+        )}
+
         {isSuspended && (
           <div style={styles.bannerError}>
             {isDisputeSuspended ? (
-              <div>
-                <strong>Account Suspended (3 Disputes Reached):</strong> Your account reached{' '}
-                {currentUserStats.disputes} disputes. You can submit your{' '}
-                <strong>Last Appeal</strong> in the Profile tab.
+              <div style={styles.hashRow}>
+                <div>
+                  <strong>Account Suspended ({currentUserStats.disputes} Warnings/Disputes):</strong>{' '}
+                  Submit your <strong>Last Appeal</strong> in Profile or contact{' '}
+                  <strong>Customer Service</strong>.
+                </div>
+                <button
+                  type="button"
+                  onClick={() => setShowSupportBox(true)}
+                  style={styles.takeBtn}
+                >
+                  Customer Service
+                </button>
               </div>
             ) : (
               <div>
@@ -3528,7 +3871,7 @@ export default function App() {
               <h2 style={styles.sectionTitle}>Active trades</h2>
               <p style={styles.mutedText}>
                 Once an order is picked, trade cancellation is locked for both parties. Only the
-                buyer can raise a dispute if needed.
+                buyer can raise a dispute with reasons, and seller can submit response & tx hash.
               </p>
             </div>
 
@@ -3637,7 +3980,16 @@ export default function App() {
                         <div style={styles.summaryBox}>
                           <div style={styles.kicker}>SUBMITTED TRANSFER PROOF</div>
                           {tr.tx_hash && (
-                            <div style={styles.monoBox}>{tr.tx_hash}</div>
+                            <div style={styles.hashRow}>
+                              <div style={styles.monoBox}>{tr.tx_hash}</div>
+                              <button
+                                type="button"
+                                onClick={() => handleCopyText(tr.tx_hash, 'Transaction Hash')}
+                                style={styles.secondaryBtn}
+                              >
+                                Copy Hash
+                              </button>
+                            </div>
                           )}
                           {tr.proof_url && (
                             <a
@@ -3654,7 +4006,70 @@ export default function App() {
 
                       {tr.dispute_reason && (
                         <div style={styles.bannerError}>
-                          Dispute reason: {tr.dispute_reason}
+                          <strong>Buyer Dispute Reason:</strong> {tr.dispute_reason}
+                        </div>
+                      )}
+
+                      {tr.seller_dispute_response && (
+                        <div style={styles.summaryBox}>
+                          <div style={styles.kicker}>SELLER DISPUTE RESPONSE / DETAILS</div>
+                          <div style={{ fontSize: '13px', color: '#e2e8f0' }}>
+                            {tr.seller_dispute_response}
+                          </div>
+                        </div>
+                      )}
+
+                      {isDisputed && isSeller && (
+                        <div style={styles.formStack}>
+                          <div style={styles.kicker}>
+                            SELLER DISPUTE DETAILS (REQUIRED FOR ADMIN REVIEW)
+                          </div>
+                          <label style={styles.fieldGroup}>
+                            <span style={styles.fieldLabel}>
+                              Your Explanation / Details on Dispute
+                            </span>
+                            <textarea
+                              rows={2}
+                              placeholder="Explain your transfer details, timing, or proof..."
+                              value={sellerDisputeReplyInputs[tr.id] ?? ''}
+                              onChange={(e) =>
+                                setSellerDisputeReplyInputs((prev) => ({
+                                  ...prev,
+                                  [tr.id]: e.target.value,
+                                }))
+                              }
+                              style={styles.input}
+                            />
+                          </label>
+
+                          <label style={styles.fieldGroup}>
+                            <span style={styles.fieldLabel}>
+                              Transaction Hash (For Blockchain Verification)
+                            </span>
+                            <input
+                              type="text"
+                              placeholder="Enter or verify Transaction Hash"
+                              value={sellerDisputeHashInputs[tr.id] ?? ''}
+                              onChange={(e) =>
+                                setSellerDisputeHashInputs((prev) => ({
+                                  ...prev,
+                                  [tr.id]: e.target.value,
+                                }))
+                              }
+                              style={styles.input}
+                            />
+                          </label>
+
+                          <button
+                            type="button"
+                            disabled={submittingTradeAction === tr.id}
+                            onClick={() => handleSellerSubmitDisputeDetails(tr)}
+                            style={styles.takeBtn}
+                          >
+                            {submittingTradeAction === tr.id
+                              ? 'Saving Details...'
+                              : 'Submit Dispute Details & Hash'}
+                          </button>
                         </div>
                       )}
 
@@ -3739,25 +4154,30 @@ export default function App() {
 
                       {!isCompleted && !isDisputed && !isCancelled && isBuyer && (
                         <div style={styles.formStack}>
-                          <input
-                            type="text"
-                            placeholder="Transfer/hash issue reason (only if raising dispute)"
-                            value={disputeReasonInputs[tr.id] ?? ''}
-                            onChange={(e) =>
-                              setDisputeReasonInputs((prev) => ({
-                                ...prev,
-                                [tr.id]: e.target.value,
-                              }))
-                            }
-                            style={styles.input}
-                          />
+                          <label style={styles.fieldGroup}>
+                            <span style={styles.fieldLabel}>
+                              Dispute Details & Reason (Required to Dispute)
+                            </span>
+                            <textarea
+                              rows={2}
+                              placeholder="Enter full reason/details why you are raising this dispute..."
+                              value={disputeReasonInputs[tr.id] ?? ''}
+                              onChange={(e) =>
+                                setDisputeReasonInputs((prev) => ({
+                                  ...prev,
+                                  [tr.id]: e.target.value,
+                                }))
+                              }
+                              style={styles.input}
+                            />
+                          </label>
                           <button
                             type="button"
                             disabled={submittingTradeAction === tr.id}
                             onClick={() => handleRaiseDispute(tr)}
                             style={styles.secondaryBtn}
                           >
-                            Raise Dispute (Transfer Issue)
+                            Raise Dispute (With Reason)
                           </button>
                         </div>
                       )}
@@ -3803,7 +4223,7 @@ export default function App() {
                         <div style={styles.monoText}>{DEPOSIT_ADDRESS}</div>
                         <button
                           type="button"
-                          onClick={() => handleCopyAddress(DEPOSIT_ADDRESS)}
+                          onClick={() => handleCopyText(DEPOSIT_ADDRESS, 'Wallet Address')}
                           style={styles.secondaryBtn}
                         >
                           Copy address
@@ -3846,7 +4266,7 @@ export default function App() {
                 <div style={styles.monoText}>{DEPOSIT_ADDRESS}</div>
                 <button
                   type="button"
-                  onClick={() => handleCopyAddress(DEPOSIT_ADDRESS)}
+                  onClick={() => handleCopyText(DEPOSIT_ADDRESS, 'Deposit Address')}
                   style={styles.secondaryBtn}
                 >
                   Copy address
@@ -3909,11 +4329,11 @@ export default function App() {
               <>
                 {isDisputeSuspended && (
                   <form onSubmit={handleSubmitLastAppeal} style={styles.takeOrderCard}>
-                    <div style={styles.kicker}>SUSPENDED AFTER 3 DISPUTES · FINAL APPEAL</div>
+                    <div style={styles.kicker}>SUSPENDED AFTER 3 WARNINGS/DISPUTES · FINAL APPEAL</div>
                     <h3 style={styles.cardTitle}>Submit Last Appeal</h3>
                     <p style={styles.mutedText}>
-                      Your account has {currentUserStats.disputes} dispute(s) against it. Submit
-                      your last appeal below for Admin review.
+                      Your account currently has {currentUserStats.disputes} warning(s)/dispute(s).
+                      Submit your last appeal below or reach out via Customer Service.
                     </p>
                     <label style={styles.fieldGroup}>
                       <span style={styles.fieldLabel}>Appeal Explanation</span>
@@ -3930,9 +4350,18 @@ export default function App() {
                         Appeal Status: <strong>{profileRecord.appeal_status}</strong>
                       </div>
                     )}
-                    <button type="submit" disabled={submittingAppeal} style={styles.primaryBtn}>
-                      {submittingAppeal ? 'Submitting Last Appeal...' : 'Submit Last Appeal'}
-                    </button>
+                    <div style={styles.orderActions}>
+                      <button type="submit" disabled={submittingAppeal} style={styles.primaryBtn}>
+                        {submittingAppeal ? 'Submitting Last Appeal...' : 'Submit Last Appeal'}
+                      </button>
+                      <button
+                        type="button"
+                        onClick={() => setShowSupportBox(true)}
+                        style={styles.secondaryBtn}
+                      >
+                        Contact Customer Service
+                      </button>
+                    </div>
                   </form>
                 )}
 
@@ -3958,7 +4387,7 @@ export default function App() {
                         <div style={styles.mutedText}>
                           {session.user.email} · Confirmation Rate:{' '}
                           <strong style={{ color: '#4ade80' }}>{currentUserStats.rate}%</strong> ·
-                          Disputes: <strong>{currentUserStats.disputes}</strong>
+                          Warnings/Disputes: <strong>{currentUserStats.disputes}</strong>
                         </div>
                       </div>
                     </div>
@@ -4098,34 +4527,98 @@ export default function App() {
               </p>
             </div>
 
+            <form onSubmit={handleAdminSaveSupportSettings} style={styles.card}>
+              <div style={styles.kicker}>CUSTOMER SERVICE / SUPPORT LINK</div>
+              <h3 style={styles.cardTitle}>Telegram, WhatsApp or Discord Link</h3>
+              <p style={styles.mutedText}>
+                Set the link where users can click and message you directly.
+              </p>
+
+              <div style={styles.twoCol}>
+                <label style={styles.fieldGroup}>
+                  <span style={styles.fieldLabel}>Support Box Title</span>
+                  <input
+                    type="text"
+                    placeholder="e.g. Customer Service (Telegram / WhatsApp / Discord)"
+                    value={supportLabelInput}
+                    onChange={(e) => setSupportLabelInput(e.target.value)}
+                    style={styles.input}
+                  />
+                </label>
+
+                <label style={styles.fieldGroup}>
+                  <span style={styles.fieldLabel}>Telegram / WhatsApp / Discord URL</span>
+                  <input
+                    type="text"
+                    placeholder="https://t.me/your_username or https://wa.me/92..."
+                    value={supportLinkInput}
+                    onChange={(e) => setSupportLinkInput(e.target.value)}
+                    style={styles.input}
+                  />
+                </label>
+              </div>
+
+              <button type="submit" style={styles.primaryBtn}>
+                Save Customer Service Link
+              </button>
+            </form>
+
             {appealedUsersList.length > 0 && (
               <div style={styles.takeOrderCard}>
-                <div style={styles.kicker}>SUSPENDED USERS & LAST APPEALS</div>
+                <div style={styles.kicker}>WARNINGS, SUSPENSIONS & LAST APPEALS</div>
                 <h3 style={styles.cardTitle}>
-                  Dispute Suspensions & Appeals ({appealedUsersList.length})
+                  Manage Warnings & Suspensions ({appealedUsersList.length})
                 </h3>
                 <div style={styles.listStack}>
                   {appealedUsersList.map((u) => {
                     const uStats = getUserCompletionStats(u.id);
+                    const isUserSuspended =
+                      Boolean(u.is_suspended) ||
+                      uStats.disputes >= MAX_DISPUTES_BEFORE_SUSPEND;
+
                     return (
                       <div key={`appeal_${u.id}`} style={styles.adminItemCard}>
                         <div>
                           <strong>
-                            {kycNameByUserId[u.id] || u.name || u.email || u.id} · Disputes:{' '}
-                            {uStats.disputes} · Rate: {uStats.rate}%
+                            {kycNameByUserId[u.id] || u.name || u.email || u.id} · Warnings/Disputes:{' '}
+                            <span style={{ color: '#fda4af' }}>
+                              {uStats.disputes}/{MAX_DISPUTES_BEFORE_SUSPEND}
+                            </span>{' '}
+                            · Status:{' '}
+                            <span style={{ color: isUserSuspended ? '#fb7185' : '#4ade80' }}>
+                              {isUserSuspended ? 'SUSPENDED' : 'ACTIVE'}
+                            </span>
                           </strong>
                           <div style={styles.mutedText}>
                             Appeal: {u.last_appeal_message || 'No appeal message submitted yet'}
                           </div>
                         </div>
-                        <button
-                          type="button"
-                          disabled={updatingAdmin}
-                          onClick={() => handleAdminReinstateUser(u)}
-                          style={styles.approveBtn}
-                        >
-                          Reinstate Account
-                        </button>
+                        <div style={styles.orderActions}>
+                          <button
+                            type="button"
+                            disabled={updatingAdmin || uStats.disputes <= 0}
+                            onClick={() => handleAdminAdjustWarnings(u, 'MINUS_ONE')}
+                            style={styles.secondaryBtn}
+                          >
+                            -1 Warning
+                          </button>
+                          <button
+                            type="button"
+                            disabled={updatingAdmin || uStats.disputes <= 0}
+                            onClick={() => handleAdminAdjustWarnings(u, 'RESET_ZERO')}
+                            style={styles.takeBtn}
+                          >
+                            Reset Warnings (0)
+                          </button>
+                          <button
+                            type="button"
+                            disabled={updatingAdmin}
+                            onClick={() => handleAdminReinstateUser(u)}
+                            style={styles.approveBtn}
+                          >
+                            Lift Suspension
+                          </button>
+                        </div>
                       </div>
                     );
                   })}
@@ -4492,44 +4985,83 @@ export default function App() {
               ) : (
                 <div style={styles.listStack}>
                   {activeAdminTradesList.map((tItem) => (
-                    <div key={tItem.id} style={styles.adminItemCard}>
-                      <div>
-                        <strong>
-                          {tItem.pair} · {Number(tItem.quantity || 0)} coins ({tItem.status})
-                        </strong>
-                        <div style={styles.mutedText}>
-                          Hash: {tItem.tx_hash || '—'} · Total:{' '}
-                          {Number(tItem.total_usdt || 0).toFixed(2)} USDT
+                    <div key={tItem.id} style={styles.adminDetailCard}>
+                      <div style={styles.cardHeaderRow}>
+                        <div>
+                          <strong>
+                            {tItem.pair} · {Number(tItem.quantity || 0)} coins ({tItem.status})
+                          </strong>
+                          <div style={styles.mutedText}>
+                            Total: {Number(tItem.total_usdt || 0).toFixed(2)} USDT · Buyer:{' '}
+                            {tItem.buyer_email || tItem.buyer_id || '—'} · Seller:{' '}
+                            {tItem.seller_email || tItem.seller_id || '—'}
+                          </div>
                         </div>
-                        {tItem.proof_url && (
-                          <a
-                            href={tItem.proof_url}
-                            target="_blank"
-                            rel="noreferrer"
-                            style={{ color: '#5eead4', fontSize: '12px' }}
+                        <div style={styles.orderActions}>
+                          <button
+                            type="button"
+                            disabled={updatingAdmin}
+                            onClick={() => handleAdminResolveTrade(tItem, 'COMPLETED')}
+                            style={styles.approveBtn}
                           >
-                            Open screenshot proof
-                          </a>
+                            Release & Complete
+                          </button>
+                          <button
+                            type="button"
+                            disabled={updatingAdmin}
+                            onClick={() => handleAdminResolveTrade(tItem, 'CANCELLED')}
+                            style={styles.rejectBtn}
+                          >
+                            Cancel / Refund
+                          </button>
+                        </div>
+                      </div>
+
+                      <div style={styles.summaryBox}>
+                        <div style={styles.kicker}>TRANSACTION HASH (BLOCKCHAIN CHECK)</div>
+                        {tItem.tx_hash ? (
+                          <div style={styles.hashRow}>
+                            <span style={styles.monoText}>{tItem.tx_hash}</span>
+                            <button
+                              type="button"
+                              onClick={() =>
+                                handleCopyText(tItem.tx_hash, 'Transaction Hash')
+                              }
+                              style={styles.takeBtn}
+                            >
+                              Copy Hash
+                            </button>
+                          </div>
+                        ) : (
+                          <span style={styles.mutedText}>No transaction hash provided yet.</span>
                         )}
                       </div>
-                      <div style={styles.orderActions}>
-                        <button
-                          type="button"
-                          disabled={updatingAdmin}
-                          onClick={() => handleAdminResolveTrade(tItem, 'COMPLETED')}
-                          style={styles.approveBtn}
-                        >
-                          Release & Complete
-                        </button>
-                        <button
-                          type="button"
-                          disabled={updatingAdmin}
-                          onClick={() => handleAdminResolveTrade(tItem, 'CANCELLED')}
-                          style={styles.rejectBtn}
-                        >
-                          Cancel / Refund
-                        </button>
+
+                      <div style={styles.summaryBox}>
+                        <div style={styles.kicker}>DISPUTE REASON (BUYER)</div>
+                        <div style={{ fontSize: '13px', color: '#fda4af' }}>
+                          {tItem.dispute_reason || 'No dispute reason recorded.'}
+                        </div>
                       </div>
+
+                      <div style={styles.summaryBox}>
+                        <div style={styles.kicker}>SELLER RESPONSE / DETAILS</div>
+                        <div style={{ fontSize: '13px', color: '#e2e8f0' }}>
+                          {tItem.seller_dispute_response ||
+                            'Seller has not submitted dispute details yet.'}
+                        </div>
+                      </div>
+
+                      {tItem.proof_url && (
+                        <a
+                          href={tItem.proof_url}
+                          target="_blank"
+                          rel="noreferrer"
+                          style={{ color: '#5eead4', fontSize: '12px', fontWeight: 600 }}
+                        >
+                          Open screenshot proof →
+                        </a>
+                      )}
                     </div>
                   ))}
                 </div>
@@ -4700,7 +5232,7 @@ export default function App() {
                         <div>
                           <strong>{kycNameByUserId[rowKey] || u.name || u.email || rowKey}</strong>
                           <div style={styles.mutedText}>
-                            Completion: {uStats.rate}% · Disputes: {uStats.disputes}
+                            Completion: {uStats.rate}% · Warnings/Disputes: {uStats.disputes}
                           </div>
                         </div>
                         <div style={styles.orderActions}>
@@ -5178,6 +5710,13 @@ const styles = {
     gap: '8px',
     fontSize: '13px',
   },
+  hashRow: {
+    display: 'flex',
+    flexWrap: 'wrap',
+    alignItems: 'center',
+    justifyContent: 'space-between',
+    gap: '8px',
+  },
   primaryBtn: {
     padding: '12px 16px',
     borderRadius: '10px',
@@ -5233,6 +5772,16 @@ const styles = {
     fontWeight: 700,
     cursor: 'pointer',
   },
+  approveLinkBtn: {
+    padding: '7px 12px',
+    borderRadius: '8px',
+    backgroundColor: '#4ade80',
+    color: '#062012',
+    fontSize: '12px',
+    fontWeight: 700,
+    textDecoration: 'none',
+    display: 'inline-block',
+  },
   rejectBtn: {
     padding: '7px 12px',
     borderRadius: '8px',
@@ -5266,7 +5815,7 @@ const styles = {
     backgroundColor: '#09121a',
     border: '1px solid #182a38',
     wordBreak: 'break-all',
-    marginTop: '4px',
+    flex: 1,
   },
   badge: {
     padding: '4px 10px',
@@ -5326,6 +5875,15 @@ const styles = {
     flexWrap: 'wrap',
     justifyContent: 'space-between',
     alignItems: 'center',
+    gap: '10px',
+  },
+  adminDetailCard: {
+    padding: '14px',
+    borderRadius: '12px',
+    backgroundColor: '#09121a',
+    border: '1px solid #1f3344',
+    display: 'flex',
+    flexDirection: 'column',
     gap: '10px',
   },
   orderActions: {
