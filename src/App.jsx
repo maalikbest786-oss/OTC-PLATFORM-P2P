@@ -316,6 +316,14 @@ async function sendEmailNotification(toEmail, subject, message) {
   }
 }
 
+function hasDisputeRecord(tradeRow) {
+  return Boolean(
+    String(tradeRow?.dispute_reason || '').trim() ||
+      String(tradeRow?.seller_dispute_response || '').trim() ||
+      tradeRow?.dispute_raised_by
+  );
+}
+
 export default function App() {
   const [activeTab, setActiveTab] = useState('order_book');
   const [showSupportBox, setShowSupportBox] = useState(false);
@@ -456,6 +464,7 @@ export default function App() {
   const [showKycHistory, setShowKycHistory] = useState(false);
   const [showDepositHistory, setShowDepositHistory] = useState(false);
   const [showTradeHistory, setShowTradeHistory] = useState(false);
+  const [showDisputeHistory, setShowDisputeHistory] = useState(true);
 
   const [kycRecord, setKycRecord] = useState(null);
   const [showKycPopup, setShowKycPopup] = useState(false);
@@ -675,11 +684,25 @@ export default function App() {
       }),
     [allTradesAdmin]
   );
+
+  const resolvedDisputesHistoryList = useMemo(
+    () =>
+      allTradesAdmin.filter((t) => {
+        const st = String(t.status || '').toUpperCase();
+        const isResolved =
+          st === 'COMPLETED' || st === 'AUTO_COMPLETED' || st === 'CANCELLED';
+        return isResolved && hasDisputeRecord(t);
+      }),
+    [allTradesAdmin]
+  );
+
   const closedAdminTradesList = useMemo(
     () =>
       allTradesAdmin.filter((t) => {
         const st = String(t.status || '').toUpperCase();
-        return st === 'COMPLETED' || st === 'AUTO_COMPLETED' || st === 'CANCELLED';
+        const isResolved =
+          st === 'COMPLETED' || st === 'AUTO_COMPLETED' || st === 'CANCELLED';
+        return isResolved && !hasDisputeRecord(t);
       }),
     [allTradesAdmin]
   );
@@ -4522,7 +4545,7 @@ export default function App() {
               <div style={styles.kicker}>ADMIN CONTROL PANEL · LATEST PENDING FIRST</div>
               <h2 style={styles.sectionTitle}>Admin Dashboard</h2>
               <p style={styles.mutedText}>
-                Pending approvals appear at the top. Approved, rejected, and completed cases are
+                Pending approvals appear at the top. Approved, rejected, and resolved items are
                 moved to History so you don’t have to scroll through old items.
               </p>
             </div>
@@ -5094,6 +5117,115 @@ export default function App() {
                     );
                   })}
                 </div>
+              )}
+            </div>
+
+            <div style={styles.takeOrderCard}>
+              <div style={styles.cardHeaderRow}>
+                <div>
+                  <div style={styles.kicker}>RESOLVED DISPUTES ARCHIVE</div>
+                  <h3 style={styles.cardTitle}>
+                    Dispute History ({resolvedDisputesHistoryList.length})
+                  </h3>
+                </div>
+                <button
+                  type="button"
+                  onClick={() => setShowDisputeHistory((prev) => !prev)}
+                  style={styles.secondaryBtn}
+                >
+                  {showDisputeHistory ? 'Hide Disputes' : 'Show Disputes'}
+                </button>
+              </div>
+
+              {showDisputeHistory && (
+                <>
+                  {resolvedDisputesHistoryList.length === 0 ? (
+                    <p style={styles.mutedText}>
+                      No resolved disputes yet. Once you decide a disputed trade (Complete or
+                      Cancel), its full record and details will appear here.
+                    </p>
+                  ) : (
+                    <div style={styles.listStack}>
+                      {resolvedDisputesHistoryList.map((dItem) => {
+                        const dSt = String(dItem.status || '').toUpperCase();
+                        return (
+                          <div key={`dispute_hist_${dItem.id}`} style={styles.adminDetailCard}>
+                            <div style={styles.cardHeaderRow}>
+                              <div>
+                                <strong>
+                                  {dItem.pair} · {Number(dItem.quantity || 0)} coins ·{' '}
+                                  {Number(dItem.total_usdt || 0).toFixed(2)} USDT
+                                </strong>
+                                <div style={styles.mutedText}>
+                                  Buyer: {dItem.buyer_email || dItem.buyer_id || '—'} · Seller:{' '}
+                                  {dItem.seller_email || dItem.seller_id || '—'}
+                                </div>
+                                {dItem.updated_at && (
+                                  <div style={styles.helperText}>
+                                    Decided At: {new Date(dItem.updated_at).toLocaleString()}
+                                  </div>
+                                )}
+                              </div>
+                              <span
+                                style={{
+                                  ...styles.statusPill,
+                                  ...(dSt === 'CANCELLED' ? styles.disputeBadge : {}),
+                                }}
+                              >
+                                DECISION: {dSt}
+                              </span>
+                            </div>
+
+                            <div style={styles.summaryBox}>
+                              <div style={styles.kicker}>BUYER DISPUTE REASON</div>
+                              <div style={{ fontSize: '13px', color: '#fda4af' }}>
+                                {dItem.dispute_reason || '—'}
+                              </div>
+                            </div>
+
+                            <div style={styles.summaryBox}>
+                              <div style={styles.kicker}>SELLER DISPUTE RESPONSE / DETAILS</div>
+                              <div style={{ fontSize: '13px', color: '#e2e8f0' }}>
+                                {dItem.seller_dispute_response || 'No seller response recorded.'}
+                              </div>
+                            </div>
+
+                            <div style={styles.summaryBox}>
+                              <div style={styles.kicker}>TRANSACTION HASH</div>
+                              {dItem.tx_hash ? (
+                                <div style={styles.hashRow}>
+                                  <span style={styles.monoText}>{dItem.tx_hash}</span>
+                                  <button
+                                    type="button"
+                                    onClick={() =>
+                                      handleCopyText(dItem.tx_hash, 'Transaction Hash')
+                                    }
+                                    style={styles.secondaryBtn}
+                                  >
+                                    Copy Hash
+                                  </button>
+                                </div>
+                              ) : (
+                                <span style={styles.mutedText}>—</span>
+                              )}
+                            </div>
+
+                            {dItem.proof_url && (
+                              <a
+                                href={dItem.proof_url}
+                                target="_blank"
+                                rel="noreferrer"
+                                style={{ color: '#5eead4', fontSize: '12px', fontWeight: 600 }}
+                              >
+                                Open proof screenshot →
+                              </a>
+                            )}
+                          </div>
+                        );
+                      })}
+                    </div>
+                  )}
+                </>
               )}
             </div>
 
