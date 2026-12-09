@@ -11,8 +11,6 @@ const ADMIN_EMAIL = 'wellwisher1413@gmail.com';
 const EMAIL_FUNCTION_NAME = 'send-p2p-notification';
 
 const TWO_HOURS_MS = 2 * 60 * 60 * 1000;
-const TWENTY_FOUR_HOURS_MS = 24 * 60 * 60 * 1000;
-const MAX_CANCELS_PER_24H = 3;
 const MAX_DISPUTES_BEFORE_SUSPEND = 3;
 
 const supabase = createClient(SUPABASE_URL, SUPABASE_PUBLISHABLE_KEY);
@@ -1368,6 +1366,15 @@ export default function App() {
 
   async function handleRaiseDispute(tr) {
     if (!session?.user?.id || !isKycApproved) return;
+    if (!tr.buyer_id || tr.buyer_id !== session.user.id) {
+      triggerAlert(
+        'error',
+        'Buyer Only',
+        'Only the buyer can raise a dispute on a picked trade.'
+      );
+      return;
+    }
+
     const reason = (disputeReasonInputs[tr.id] || '').trim();
     if (!reason) {
       triggerAlert(
@@ -1378,8 +1385,7 @@ export default function App() {
       return;
     }
 
-    const counterpartId =
-      tr.seller_id === session.user.id ? tr.buyer_id : tr.seller_id;
+    const counterpartId = tr.seller_id || null;
 
     setSubmittingTradeAction(tr.id);
     try {
@@ -1387,7 +1393,7 @@ export default function App() {
         status: 'DISPUTED',
         dispute_reason: reason,
         dispute_raised_by: session.user.id,
-        dispute_against_user_id: counterpartId || null,
+        dispute_against_user_id: counterpartId,
         updated_at: new Date().toISOString(),
       });
 
@@ -1405,8 +1411,8 @@ export default function App() {
 
       await sendEmailNotification(
         ADMIN_EMAIL,
-        `Trade Disputed (${tr.pair || 'P2P'})`,
-        `Dispute raised on trade ${tr.id} (${tr.pair || ''}). Reason: "${reason}".`
+        `Trade Disputed by Buyer (${tr.pair || 'P2P'})`,
+        `Buyer raised dispute on trade ${tr.id} (${tr.pair || ''}). Reason: "${reason}".`
       );
 
       setDisputeReasonInputs((prev) => ({ ...prev, [tr.id]: '' }));
@@ -1580,7 +1586,7 @@ export default function App() {
         'Account Suspended',
         isDisputeSuspended
           ? `Account suspended after ${currentUserStats.disputes} disputes. Submit your Last Appeal in Profile.`
-          : `Account is suspended for 24h due to repeated trade cancellations. Remaining: ${formatRemainingTime(
+          : `Account is suspended. Remaining: ${formatRemainingTime(
               suspendedUntilMs - Date.now()
             )}.`
       );
@@ -1591,7 +1597,7 @@ export default function App() {
       triggerAlert(
         'error',
         'Withdrawal Locked',
-        'Withdrawal is locked while you have an active trade in escrow. Complete or cancel active trades first.'
+        'Withdrawal is locked while you have an active trade in escrow. Complete active trades first.'
       );
       return;
     }
@@ -1760,113 +1766,6 @@ export default function App() {
       triggerAlert('error', 'Reject Failed', err?.message || 'Failed to reject withdrawal.');
     } finally {
       setUpdatingAdmin(false);
-    }
-  }
-
-  async function handleCancelTradeWithLimit(tr) {
-    if (!session?.user?.id || !isKycApproved) return;
-
-    const isBuyerRole = Boolean(tr.buyer_id && tr.buyer_id === session.user.id);
-    if (isBuyerRole || tr.seller_id !== session.user.id) {
-      triggerAlert(
-        'error',
-        'Seller Only',
-        'Buyer cannot cancel trades. Only seller can cancel before transfer.'
-      );
-      return;
-    }
-
-    const isAlreadyTransferred =
-      Boolean(tr.seller_sent) ||
-      String(tr.status || '').toUpperCase() === 'TRANSFERRED' ||
-      String(tr.status || '').toUpperCase() === 'SENT_AWAITING_BUYER';
-
-    if (isAlreadyTransferred) {
-      triggerAlert(
-        'error',
-        'Cancel Locked After Transfer',
-        'Trade cannot be cancelled after seller marks Transferred.'
-      );
-      return;
-    }
-
-    const currentNow = Date.now();
-    if (isSuspended) {
-      triggerAlert(
-        'error',
-        'Account Suspended',
-        isDisputeSuspended
-          ? `Account suspended after ${currentUserStats.disputes} disputes.`
-          : `Account is suspended for 24h. Remaining: ${formatRemainingTime(
-              suspendedUntilMs - currentNow
-            )}.`
-      );
-      return;
-    }
-
-    const rawTimestamps = Array.isArray(profileRecord?.cancel_timestamps)
-      ? profileRecord.cancel_timestamps
-      : [];
-    const recentCancels = rawTimestamps
-      .map((ts) => (typeof ts === 'number' ? ts : Date.parse(ts)))
-      .filter((ts) => !Number.isNaN(ts) && currentNow - ts < TWENTY_FOUR_HOURS_MS);
-
-    const updatedCancels = [...recentCancels, currentNow];
-    const reachedLimit = updatedCancels.length >= MAX_CANCELS_PER_24H;
-    const nextSuspendedIso = reachedLimit
-      ? new Date(currentNow + TWENTY_FOUR_HOURS_MS).toISOString()
-      : profileRecord?.suspended_until || null;
-
-    setSubmittingTradeAction(tr.id);
-    setStatusBanner(null);
-
-    try {
-      await updateWithFallback('trades', 'id', tr.id, {
-        status: 'CANCELLED',
-        buyer_confirmed: false,
-        updated_at: new Date().toISOString(),
-      });
-
-      if (tr.order_id) {
-        const { data: origOrder } = await supabase
-          .from('orders')
-          .select('*')
-          .eq('id', tr.order_id)
-          .maybeSingle();
-
-        if (origOrder) {
-          const restoredQty = Number(
-            (getOrderQty(origOrder) + Number(tr.quantity || 0)).toFixed(6)
-          );
-          const priceVal = getOrderPrice(origOrder) || Number(tr.price_per_coin || 0);
-          await updateWithFallback('orders', 'id', origOrder.id, {
-            coin_quantity: restoredQty,
-            coin_amount: restoredQty,
-            total_usdt: Number((restoredQty * priceVal).toFixed(4)),
-            status: 'OPEN',
-          });
-        }
-      }
-
-      if (profileRecord?.id) {
-        await updateWithFallback('app_users', 'id', profileRecord.id, {
-          cancel_timestamps: updatedCancels,
-          ...(reachedLimit ? { suspended_until: nextSuspendedIso } : {}),
-        });
-      }
-
-      triggerAlert(
-        reachedLimit ? 'error' : 'success',
-        reachedLimit ? '24h Suspension Triggered' : 'Trade Cancelled',
-        reachedLimit
-          ? `Trade cancelled (${updatedCancels.length}/${MAX_CANCELS_PER_24H} in 24h). Account suspended for 24 hours.`
-          : `Trade cancelled (${updatedCancels.length}/${MAX_CANCELS_PER_24H} cancellations used in 24h). Balance updated immediately.`
-      );
-      await loadExchangeData({ notifyOnChange: false });
-    } catch (err) {
-      triggerAlert('error', 'Cancel Failed', err?.message || 'Failed to cancel trade.');
-    } finally {
-      setSubmittingTradeAction(null);
     }
   }
 
@@ -2181,7 +2080,7 @@ export default function App() {
         'Account Suspended',
         isDisputeSuspended
           ? `Account suspended after ${currentUserStats.disputes} disputes. Submit your Last Appeal in Profile.`
-          : `Account is suspended for 24h due to trade cancellations. Remaining: ${formatRemainingTime(
+          : `Account is suspended. Remaining: ${formatRemainingTime(
               suspendedUntilMs - Date.now()
             )}.`
       );
@@ -2289,7 +2188,7 @@ export default function App() {
         'Account Suspended',
         isDisputeSuspended
           ? `Account suspended after ${currentUserStats.disputes} disputes. Submit your Last Appeal in Profile.`
-          : `Account is suspended for 24h. Remaining: ${formatRemainingTime(
+          : `Account is suspended. Remaining: ${formatRemainingTime(
               suspendedUntilMs - Date.now()
             )}.`
       );
@@ -2322,7 +2221,7 @@ export default function App() {
       triggerAlert(
         'error',
         'Account Suspended',
-        'Account is suspended due to trade cancellations or disputes.'
+        'Account is suspended due to disputes.'
       );
       return;
     }
@@ -2526,7 +2425,7 @@ export default function App() {
       triggerAlert(
         'success',
         'Transferred & Buyer Notified',
-        'Marked as TRANSFERRED. Cancel option is now locked; buyer has 2h to confirm or auto-complete.'
+        'Marked as TRANSFERRED. Buyer has 2h to confirm or raise dispute.'
       );
       await loadExchangeData({ notifyOnChange: false });
     } catch (err) {
@@ -3126,8 +3025,7 @@ export default function App() {
               </div>
             ) : (
               <div>
-                <strong>Account Suspended (24h):</strong> Maximum {MAX_CANCELS_PER_24H} trade
-                cancellations reached within 24 hours. Remaining suspension time:{' '}
+                <strong>Account Suspended:</strong> Remaining suspension time:{' '}
                 <strong>{formatRemainingTime(suspendedUntilMs - nowMs)}</strong>.
               </div>
             )}
@@ -3576,9 +3474,8 @@ export default function App() {
               <div style={styles.kicker}>TRADE ACTIVITY & 2-HOUR SETTLEMENT</div>
               <h2 style={styles.sectionTitle}>Active trades</h2>
               <p style={styles.mutedText}>
-                Seller can cancel only before transfer. Once seller submits Hash + Screenshot and
-                marks Transferred, cancel is locked and buyer can Confirm or Raise Dispute (2h
-                auto-complete).
+                Once an order is picked, trade cancellation is locked for both parties. Only the
+                buyer can raise a dispute if needed.
               </p>
             </div>
 
@@ -3627,14 +3524,6 @@ export default function App() {
                     Boolean(tr.seller_sent) ||
                     stUpper === 'TRANSFERRED' ||
                     stUpper === 'SENT_AWAITING_BUYER';
-
-                  const canSellerCancelBeforeTransfer =
-                    !isBuyer &&
-                    isSeller &&
-                    !isCompleted &&
-                    !isDisputed &&
-                    !isCancelled &&
-                    !isAlreadyTransferred;
 
                   const displayStatusLabel =
                     isCompleted || isDisputed || isCancelled
@@ -3760,17 +3649,6 @@ export default function App() {
                                 ? 'Submitting...'
                                 : 'Transferred (Submit Hash & Screenshot)'}
                             </button>
-
-                            {canSellerCancelBeforeTransfer && (
-                              <button
-                                type="button"
-                                disabled={submittingTradeAction === tr.id}
-                                onClick={() => handleCancelTradeWithLimit(tr)}
-                                style={styles.rejectBtn}
-                              >
-                                Cancel Trade
-                              </button>
-                            )}
                           </div>
                         </div>
                       )}
@@ -3778,8 +3656,8 @@ export default function App() {
                       {!isCompleted && !isDisputed && !isCancelled && isSeller && isAlreadyTransferred && (
                         <div style={styles.orderActions}>
                           <span style={styles.mutedText}>
-                            Proof submitted & transfer marked. Cancel is locked; waiting for buyer
-                            confirmation or 2-hour auto-confirm.
+                            Proof submitted & transfer marked. Waiting for buyer confirmation or
+                            2-hour auto-confirm.
                           </span>
                         </div>
                       )}
@@ -3806,7 +3684,7 @@ export default function App() {
                         </div>
                       )}
 
-                      {!isCompleted && !isDisputed && !isCancelled && (
+                      {!isCompleted && !isDisputed && !isCancelled && isBuyer && (
                         <div style={styles.formStack}>
                           <input
                             type="text"
@@ -5355,74 +5233,3 @@ const styles = {
   },
   disputeBadge: {
     backgroundColor: '#3b151a',
-    color: '#fda4af',
-  },
-  emptyState: {
-    padding: '28px 16px',
-    borderRadius: '10px',
-    border: '1px dashed #223647',
-    textAlign: 'center',
-    display: 'flex',
-    flexDirection: 'column',
-    gap: '6px',
-  },
-  emptyTitle: {
-    fontSize: '16px',
-    fontWeight: 700,
-  },
-  listStack: {
-    display: 'flex',
-    flexDirection: 'column',
-    gap: '8px',
-  },
-  orderRowCard: {
-    padding: '12px',
-    borderRadius: '10px',
-    backgroundColor: '#09121a',
-    border: '1px solid #182a38',
-    display: 'flex',
-    flexWrap: 'wrap',
-    justifyContent: 'space-between',
-    alignItems: 'center',
-    gap: '10px',
-  },
-  adminItemCard: {
-    padding: '12px',
-    borderRadius: '10px',
-    backgroundColor: '#09121a',
-    border: '1px solid #182a38',
-    display: 'flex',
-    flexWrap: 'wrap',
-    justifyContent: 'space-between',
-    alignItems: 'center',
-    gap: '10px',
-  },
-  orderActions: {
-    display: 'flex',
-    flexWrap: 'wrap',
-    alignItems: 'center',
-    gap: '8px',
-  },
-  formStack: {
-    display: 'flex',
-    flexDirection: 'column',
-    gap: '12px',
-    marginTop: '4px',
-  },
-  banner: {
-    padding: '10px 14px',
-    borderRadius: '10px',
-    fontSize: '13px',
-    fontWeight: 600,
-  },
-  bannerSuccess: {
-    backgroundColor: '#0f2d28',
-    color: '#6ee7b7',
-    border: '1px solid #1e594d',
-  },
-  bannerError: {
-    backgroundColor: '#2d1216',
-    color: '#fda4af',
-    border: '1px solid #6b222c',
-  },
-};
