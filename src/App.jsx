@@ -23,8 +23,8 @@ const INITIAL_PAIRS = [
   'ITLG/USDT',
   'VERY/USDT',
 ];
-const DEFAULT_FEE_TYPE = 'PERCENTAGE'; // 'PERCENTAGE' or 'FIXED_USDT'
-const DEFAULT_FEE_VALUE = 1.0; // 1% default when PERCENTAGE
+const DEFAULT_FEE_TYPE = 'PERCENTAGE';
+const DEFAULT_FEE_VALUE = 1.0;
 const DEFAULT_FEE_MODE = 'SPLIT_50_50';
 const DEFAULT_WITHDRAW_FEE_USDT = 0.1;
 
@@ -5233,3 +5233,68 @@ const styles = {
   },
   disputeBadge: {
     backgroundColor: '#3b151a',
+    color: '#fda4af',
+  },
+  emptyState: {
+    padding: '28px 16px',
+    borderRadius: '10px',
+    border: '1px dashed #223647',
+    textAlign: 'center',
+    display: 'flex',
+    flexDirection: 'column',
+    gap: '6px',
+  },
+  emptyTitle: {
+    fontSize: '16px',
+    fontWeight: 700,
+  },
+  listStack: {
+    display: 'flex',
+    flexDirection: 'column',
+    gap: '8px',
+  },
+  orderRowCard: {
+    padding: '12px',
+    borderRadius: '10px',
+    backgroundColor: '#09121a',
+    border: '1px solid #182a38',
+    display: 'flex',
+    flexWrap: 'wrap',
+    justifyContent: 'space-between',
+    alignItems: 'center',
+    gap: '10px',
+  },
+  adminItemCard: {
+    padding: '12px',
+    borderRadius: '10px',
+    backgroundColor: '#09121a',
+    border: '1px solid #182a38',
+    display: 'flex',
+    flexWrap: 'wrap',
+    justifyContent: 'space-between',
+    alignItems: 'center',
+    gap: '10px',
+  },
+  formStack: {
+    display: 'flex',
+    flexDirection: 'column',
+    gap: '12px',
+    marginTop: '4px',
+  },
+  banner: {
+    padding: '10px 14px',
+    borderRadius: '10px',
+    fontSize: '13px',
+    fontWeight: 600,
+  },
+  bannerSuccess: {
+    backgroundColor: '#0f2d28',
+    color: '#6ee7b7',
+    border: '1px solid #1e594d',
+  },
+  bannerError: {
+    backgroundColor: '#2d1216',
+    color: '#fda4af',
+    border: '1px solid #6b222c',
+  },
+};
