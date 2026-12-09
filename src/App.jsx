@@ -330,6 +330,7 @@ export default function App() {
   const [session, setSession] = useState(null);
   const [nowMs, setNowMs] = useState(() => Date.now());
   const seenTradeEventsRef = useRef(new Set());
+  const takeOrderBoxRef = useRef(null);
 
   const [feeType, setFeeType] = useState(() => {
     try {
@@ -436,6 +437,7 @@ export default function App() {
   const [coinQuantity, setCoinQuantity] = useState('');
   const [receivingWallet, setReceivingWallet] = useState('');
   const [submittingOrder, setSubmittingOrder] = useState(false);
+  const [cancellingOrderId, setCancellingOrderId] = useState(null);
 
   const [selectedOrderToTake, setSelectedOrderToTake] = useState(null);
   const [takeQuantity, setTakeQuantity] = useState('');
@@ -645,6 +647,12 @@ export default function App() {
       ),
     [usersList, userStatsById]
   );
+
+  useEffect(() => {
+    if (selectedOrderToTake && takeOrderBoxRef.current) {
+      takeOrderBoxRef.current.scrollIntoView({ behavior: 'smooth', block: 'center' });
+    }
+  }, [selectedOrderToTake]);
 
   useEffect(() => {
     try {
@@ -966,7 +974,7 @@ export default function App() {
     if (buyerEmail) {
       await sendEmailNotification(
         buyerEmail,
-        `Trade Completed (${activeRow.pair || 'P2P'})`,
+        `Trade Completed (${activeRow.pair || 'OTC'})`,
         `Your trade for ${Number(activeRow.quantity || 0)} coins (${tradeAmt.toFixed(
           2
         )} USDT) on ${activeRow.pair || ''} is now COMPLETED.`
@@ -975,7 +983,7 @@ export default function App() {
     if (sellerEmail) {
       await sendEmailNotification(
         sellerEmail,
-        `Trade Completed (${activeRow.pair || 'P2P'})`,
+        `Trade Completed (${activeRow.pair || 'OTC'})`,
         `Your trade for ${Number(activeRow.quantity || 0)} coins (${tradeAmt.toFixed(
           2
         )} USDT) on ${activeRow.pair || ''} is now COMPLETED.`
@@ -1364,6 +1372,38 @@ export default function App() {
     }
   }
 
+  async function handleCancelOwnOpenOrder(ord) {
+    if (!session?.user?.id || !ord?.id) return;
+    const isOwnOrder =
+      ord.user_id === session.user.id || ord.creator_id === session.user.id;
+    if (!isOwnOrder) return;
+
+    setCancellingOrderId(ord.id);
+    try {
+      await updateWithFallback('orders', 'id', ord.id, {
+        status: 'CANCELLED',
+        updated_at: new Date().toISOString(),
+      });
+      if (selectedOrderToTake?.id === ord.id) {
+        setSelectedOrderToTake(null);
+      }
+      triggerAlert(
+        'success',
+        'Order Cancelled',
+        'Your open order has been cancelled. You can place a new order anytime.'
+      );
+      await loadExchangeData({ notifyOnChange: false });
+    } catch (err) {
+      triggerAlert(
+        'error',
+        'Cancel Failed',
+        err?.message || 'Failed to cancel open order.'
+      );
+    } finally {
+      setCancellingOrderId(null);
+    }
+  }
+
   async function handleRaiseDispute(tr) {
     if (!session?.user?.id || !isKycApproved) return;
     if (!tr.buyer_id || tr.buyer_id !== session.user.id) {
@@ -1411,7 +1451,7 @@ export default function App() {
 
       await sendEmailNotification(
         ADMIN_EMAIL,
-        `Trade Disputed by Buyer (${tr.pair || 'P2P'})`,
+        `Trade Disputed by Buyer (${tr.pair || 'OTC'})`,
         `Buyer raised dispute on trade ${tr.id} (${tr.pair || ''}). Reason: "${reason}".`
       );
 
@@ -1491,7 +1531,7 @@ export default function App() {
         await sendEmailNotification(
           userRow.email,
           'Account Reinstated After Appeal',
-          'Admin reviewed your appeal and reinstated your P2P trading account.'
+          'Admin reviewed your appeal and reinstated your OTC trading account.'
         );
       }
       triggerAlert('success', 'User Reinstated', 'Account suspension lifted.');
@@ -2414,7 +2454,7 @@ export default function App() {
       if (tr.buyer_email) {
         await sendEmailNotification(
           tr.buyer_email,
-          `Seller Sent Coins (${tr.pair || 'P2P'}) — Confirm Trade`,
+          `Seller Sent Coins (${tr.pair || 'OTC'}) — Confirm Trade`,
           `Seller submitted transfer proof (Hash: ${hashVal}) for ${Number(
             tr.quantity || 0
           )} coins on ${tr.pair || ''}. Please review and click Confirm & Complete Trade.`
@@ -3066,12 +3106,12 @@ export default function App() {
                 style={styles.avatarImg}
               />
             ) : (
-              <div style={styles.logoBadge}>PX</div>
+              <div style={styles.logoBadge}>OTC</div>
             )}
             <div>
-              <h1 style={styles.title}>P2P Direct Exchange</h1>
+              <h1 style={styles.title}>OTC trading platform</h1>
               <div style={styles.subtitleRow}>
-                <span style={styles.subtitle}>Peer-to-peer trading</span>
+                <span style={styles.subtitle}>Over-the-counter desk</span>
                 <span style={styles.statusDot}>● Supabase Connected</span>
               </div>
             </div>
@@ -3201,8 +3241,88 @@ export default function App() {
               </div>
             </div>
 
+            <div style={styles.card}>
+              <div style={styles.cardHeaderRow}>
+                <div>
+                  <div style={styles.kicker}>LOADED FROM SUPABASE</div>
+                  <h3 style={styles.cardTitle}>Open orders ({selectedPair})</h3>
+                </div>
+                <span style={styles.badge}>{visibleOpenOrders.length} open</span>
+              </div>
+
+              {loadingData ? (
+                <p style={styles.mutedText}>Loading orders...</p>
+              ) : visibleOpenOrders.length === 0 ? (
+                <div style={styles.emptyState}>
+                  <div>—</div>
+                  <div style={styles.emptyTitle}>No open orders yet</div>
+                  <div style={styles.mutedText}>
+                    Place a buy or sell order in {selectedPair} below to see it appear here.
+                  </div>
+                </div>
+              ) : (
+                <div style={styles.listStack}>
+                  {visibleOpenOrders.map((ord) => {
+                    const sideLabel = String(ord.type || ord.side || 'buy').toUpperCase();
+                    const priceVal = getOrderPrice(ord);
+                    const qtyVal = getOrderQty(ord);
+                    const creatorId =
+                      ord.creator_id || ord.user_id || ord.buyer_id || ord.seller_id || '';
+                    const traderFullName = getOrderCreatorFullName(ord);
+                    const traderStats = getUserCompletionStats(creatorId);
+                    const isOwnOrder =
+                      session?.user?.id &&
+                      (ord.user_id === session.user.id || ord.creator_id === session.user.id);
+
+                    return (
+                      <div key={ord.id} style={styles.orderRowCard}>
+                        <div>
+                          <strong>
+                            {sideLabel} · {ord.pair || selectedPair}
+                          </strong>
+                          <div style={styles.helperText}>
+                            {sideLabel === 'SELL' ? 'Seller' : 'Buyer'}:{' '}
+                            <strong style={{ color: '#5eead4' }}>{traderFullName}</strong> ·
+                            Completion: <strong style={{ color: '#4ade80' }}>{traderStats.rate}%</strong>
+                          </div>
+                          <div style={styles.mutedText}>
+                            Price: {priceVal.toFixed(4)} USDT · Available Qty: <strong>{qtyVal}</strong>
+                          </div>
+                        </div>
+                        <div style={styles.orderActions}>
+                          <span style={styles.statusPill}>{ord.status || 'OPEN'}</span>
+                          {isOwnOrder ? (
+                            <button
+                              type="button"
+                              disabled={cancellingOrderId === ord.id}
+                              onClick={() => handleCancelOwnOpenOrder(ord)}
+                              style={styles.rejectBtn}
+                            >
+                              {cancellingOrderId === ord.id ? 'Cancelling...' : 'Cancel'}
+                            </button>
+                          ) : (
+                            <button
+                              type="button"
+                              onClick={() => openTakeOrderModal(ord)}
+                              style={styles.takeBtn}
+                            >
+                              {sideLabel === 'BUY' ? 'Sell / Take' : 'Buy / Take'}
+                            </button>
+                          )}
+                        </div>
+                      </div>
+                    );
+                  })}
+                </div>
+              )}
+            </div>
+
             {selectedOrderToTake && (
-              <form onSubmit={handleConfirmTakeOrder} style={styles.takeOrderCard}>
+              <form
+                ref={takeOrderBoxRef}
+                onSubmit={handleConfirmTakeOrder}
+                style={styles.takeOrderCard}
+              >
                 <div style={styles.cardHeaderRow}>
                   <div>
                     <div style={styles.kicker}>PARTIAL OR FULL FILL · 2H WINDOW</div>
@@ -3218,7 +3338,7 @@ export default function App() {
                     onClick={() => setSelectedOrderToTake(null)}
                     style={styles.secondaryBtn}
                   >
-                    Cancel
+                    Close
                   </button>
                 </div>
 
@@ -3394,77 +3514,10 @@ export default function App() {
                 {submittingOrder
                   ? 'Posting order...'
                   : orderSide === 'buy'
-                  ? `Post buy order (${baseCoin}) →`
-                  : `Post sell order (${baseCoin}) →`}
+                  ? `Place buy order (${baseCoin}) →`
+                  : `Place sell order (${baseCoin}) →`}
               </button>
             </form>
-
-            <div style={styles.card}>
-              <div style={styles.cardHeaderRow}>
-                <div>
-                  <div style={styles.kicker}>LOADED FROM SUPABASE</div>
-                  <h3 style={styles.cardTitle}>Open orders ({selectedPair})</h3>
-                </div>
-                <span style={styles.badge}>{visibleOpenOrders.length} open</span>
-              </div>
-
-              {loadingData ? (
-                <p style={styles.mutedText}>Loading orders...</p>
-              ) : visibleOpenOrders.length === 0 ? (
-                <div style={styles.emptyState}>
-                  <div>—</div>
-                  <div style={styles.emptyTitle}>No open orders yet</div>
-                  <div style={styles.mutedText}>
-                    Post a buy or sell order in {selectedPair} to see it appear here.
-                  </div>
-                </div>
-              ) : (
-                <div style={styles.listStack}>
-                  {visibleOpenOrders.map((ord) => {
-                    const sideLabel = String(ord.type || ord.side || 'buy').toUpperCase();
-                    const priceVal = getOrderPrice(ord);
-                    const qtyVal = getOrderQty(ord);
-                    const creatorId =
-                      ord.creator_id || ord.user_id || ord.buyer_id || ord.seller_id || '';
-                    const traderFullName = getOrderCreatorFullName(ord);
-                    const traderStats = getUserCompletionStats(creatorId);
-                    const isOwnOrder =
-                      session?.user?.id &&
-                      (ord.user_id === session.user.id || ord.creator_id === session.user.id);
-
-                    return (
-                      <div key={ord.id} style={styles.orderRowCard}>
-                        <div>
-                          <strong>
-                            {sideLabel} · {ord.pair || selectedPair}
-                          </strong>
-                          <div style={styles.helperText}>
-                            {sideLabel === 'SELL' ? 'Seller' : 'Buyer'}:{' '}
-                            <strong style={{ color: '#5eead4' }}>{traderFullName}</strong> ·
-                            Completion: <strong style={{ color: '#4ade80' }}>{traderStats.rate}%</strong>
-                          </div>
-                          <div style={styles.mutedText}>
-                            Price: {priceVal.toFixed(4)} USDT · Available Qty: <strong>{qtyVal}</strong>
-                          </div>
-                        </div>
-                        <div style={styles.orderActions}>
-                          <span style={styles.statusPill}>{ord.status || 'OPEN'}</span>
-                          {!isOwnOrder && (
-                            <button
-                              type="button"
-                              onClick={() => openTakeOrderModal(ord)}
-                              style={styles.takeBtn}
-                            >
-                              {sideLabel === 'BUY' ? 'Sell / Take' : 'Buy / Take'}
-                            </button>
-                          )}
-                        </div>
-                      </div>
-                    );
-                  })}
-                </div>
-              )}
-            </div>
           </section>
         )}
 
@@ -5114,187 +5167,4 @@ const styles = {
     padding: '12px',
     borderRadius: '10px',
     backgroundColor: '#09121a',
-    border: '1px solid #182a38',
-    display: 'flex',
-    flexDirection: 'column',
-    gap: '6px',
-  },
-  summaryRow: {
-    display: 'flex',
-    justifyContent: 'space-between',
-    gap: '8px',
-    fontSize: '13px',
-  },
-  primaryBtn: {
-    padding: '12px 16px',
-    borderRadius: '10px',
-    border: 'none',
-    backgroundColor: '#4ade80',
-    color: '#062012',
-    fontSize: '15px',
-    fontWeight: 700,
-    cursor: 'pointer',
-  },
-  sellSubmitBtn: {
-    backgroundColor: '#fb7185',
-    color: '#28070c',
-  },
-  primaryBtnCompact: {
-    padding: '8px 14px',
-    borderRadius: '8px',
-    border: 'none',
-    backgroundColor: '#4ade80',
-    color: '#062012',
-    fontSize: '13px',
-    fontWeight: 700,
-    cursor: 'pointer',
-  },
-  secondaryBtn: {
-    padding: '8px 12px',
-    borderRadius: '8px',
-    border: '1px solid #263d52',
-    backgroundColor: '#122130',
-    color: '#e2e8f0',
-    fontSize: '12px',
-    fontWeight: 600,
-    cursor: 'pointer',
-    alignSelf: 'flex-start',
-  },
-  takeBtn: {
-    padding: '7px 12px',
-    borderRadius: '8px',
-    border: 'none',
-    backgroundColor: '#2dd4bf',
-    color: '#04201e',
-    fontSize: '12px',
-    fontWeight: 700,
-    cursor: 'pointer',
-  },
-  approveBtn: {
-    padding: '7px 12px',
-    borderRadius: '8px',
-    border: 'none',
-    backgroundColor: '#4ade80',
-    color: '#062012',
-    fontSize: '12px',
-    fontWeight: 700,
-    cursor: 'pointer',
-  },
-  rejectBtn: {
-    padding: '7px 12px',
-    borderRadius: '8px',
-    border: 'none',
-    backgroundColor: '#fb7185',
-    color: '#28070c',
-    fontSize: '12px',
-    fontWeight: 700,
-    cursor: 'pointer',
-  },
-  addressCard: {
-    padding: '12px',
-    borderRadius: '10px',
-    backgroundColor: '#09121a',
-    border: '1px solid #1d3040',
-    display: 'flex',
-    flexDirection: 'column',
-    gap: '10px',
-  },
-  monoText: {
-    fontFamily: 'monospace',
-    fontSize: '13px',
-    color: '#f8fafc',
-    wordBreak: 'break-all',
-  },
-  monoBox: {
-    fontFamily: 'monospace',
-    fontSize: '13px',
-    padding: '10px 12px',
-    borderRadius: '8px',
-    backgroundColor: '#09121a',
-    border: '1px solid #182a38',
-    wordBreak: 'break-all',
-    marginTop: '4px',
-  },
-  badge: {
-    padding: '4px 10px',
-    borderRadius: '999px',
-    backgroundColor: '#132433',
-    color: '#cbd5e1',
-    fontSize: '12px',
-    fontWeight: 600,
-  },
-  statusPill: {
-    padding: '4px 10px',
-    borderRadius: '999px',
-    backgroundColor: '#0f2d28',
-    color: '#34d399',
-    fontSize: '12px',
-    fontWeight: 700,
-  },
-  disputeBadge: {
-    backgroundColor: '#3b151a',
-    color: '#fda4af',
-  },
-  emptyState: {
-    padding: '28px 16px',
-    borderRadius: '10px',
-    border: '1px dashed #223647',
-    textAlign: 'center',
-    display: 'flex',
-    flexDirection: 'column',
-    gap: '6px',
-  },
-  emptyTitle: {
-    fontSize: '16px',
-    fontWeight: 700,
-  },
-  listStack: {
-    display: 'flex',
-    flexDirection: 'column',
-    gap: '8px',
-  },
-  orderRowCard: {
-    padding: '12px',
-    borderRadius: '10px',
-    backgroundColor: '#09121a',
-    border: '1px solid #182a38',
-    display: 'flex',
-    flexWrap: 'wrap',
-    justifyContent: 'space-between',
-    alignItems: 'center',
-    gap: '10px',
-  },
-  adminItemCard: {
-    padding: '12px',
-    borderRadius: '10px',
-    backgroundColor: '#09121a',
-    border: '1px solid #182a38',
-    display: 'flex',
-    flexWrap: 'wrap',
-    justifyContent: 'space-between',
-    alignItems: 'center',
-    gap: '10px',
-  },
-  formStack: {
-    display: 'flex',
-    flexDirection: 'column',
-    gap: '12px',
-    marginTop: '4px',
-  },
-  banner: {
-    padding: '10px 14px',
-    borderRadius: '10px',
-    fontSize: '13px',
-    fontWeight: 600,
-  },
-  bannerSuccess: {
-    backgroundColor: '#0f2d28',
-    color: '#6ee7b7',
-    border: '1px solid #1e594d',
-  },
-  bannerError: {
-    backgroundColor: '#2d1216',
-    color: '#fda4af',
-    border: '1px solid #6b222c',
-  },
-};
+    border: '1px solid #182a3
