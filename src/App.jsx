@@ -33,6 +33,10 @@ const DEFAULT_WITHDRAW_FEE_USDT = 0.1;
 const DEFAULT_SUPPORT_LINK = 'https://t.me/';
 const DEFAULT_SUPPORT_LABEL = 'Customer Service (Telegram / WhatsApp / Discord)';
 
+function normalizePair(pairVal) {
+  return String(pairVal || '').trim().toUpperCase();
+}
+
 function generateUuid() {
   if (typeof crypto !== 'undefined' && typeof crypto.randomUUID === 'function') {
     return crypto.randomUUID();
@@ -401,6 +405,9 @@ export default function App() {
   const [nowMs, setNowMs] = useState(() => Date.now());
   const seenTradeEventsRef = useRef(new Set());
   const takeOrderBoxRef = useRef(null);
+  const loadSeqRef = useRef(0);
+  const selectedPairRef = useRef(selectedPair);
+  const pairsRef = useRef(pairs);
 
   const [feeType, setFeeType] = useState(() => {
     try {
@@ -532,6 +539,14 @@ export default function App() {
 
   const [balanceInputs, setBalanceInputs] = useState({});
   const [updatingAdmin, setUpdatingAdmin] = useState(false);
+
+  useEffect(() => {
+    selectedPairRef.current = selectedPair;
+  }, [selectedPair]);
+
+  useEffect(() => {
+    pairsRef.current = pairs;
+  }, [pairs]);
 
   const isAdmin =
     Boolean(session?.user?.email) &&
@@ -974,7 +989,7 @@ export default function App() {
           const row = payload.new || {};
           if (row.seller_id === session.user.id || row.buyer_id === session.user.id) {
             showLiveTradeAlert(row, session.user.id);
-            loadExchangeData({ notifyOnChange: false });
+            loadExchangeData({ notifyOnChange: true });
           }
         }
       )
@@ -1343,6 +1358,12 @@ export default function App() {
   }
 
   async function loadExchangeData({ notifyOnChange = false } = {}) {
+    const seq = ++loadSeqRef.current;
+    const requestedPairNorm = normalizePair(
+      selectedPairRef.current || INITIAL_PAIRS[0]
+    );
+    const activePairsList = pairsRef.current;
+
     if (!notifyOnChange) {
       setLoadingData(true);
     }
@@ -1357,6 +1378,8 @@ export default function App() {
         .select('user_id, full_name, status, created_at')
         .order('created_at', { ascending: false });
 
+      if (seq !== loadSeqRef.current) return;
+
       if (Array.isArray(approvedKycRows)) {
         approvedKycRows.forEach((row) => {
           if (row.user_id && row.full_name && !kycMap[row.user_id]) {
@@ -1370,6 +1393,8 @@ export default function App() {
         .select('*')
         .order('created_at', { ascending: false });
 
+      if (seq !== loadSeqRef.current) return;
+
       if (Array.isArray(publicUsersRows)) {
         publicUsersRows.forEach((row) => {
           if (row.id && row.name) {
@@ -1381,6 +1406,8 @@ export default function App() {
       const { data: allTradesForStats } = await supabase
         .from('trades')
         .select('id, buyer_id, seller_id, status, buyer_confirmed, dispute_against_user_id');
+
+      if (seq !== loadSeqRef.current) return;
 
       if (Array.isArray(allTradesForStats)) {
         const ensureStats = (uid) => {
@@ -1436,24 +1463,38 @@ export default function App() {
         .select('*')
         .order('created_at', { ascending: false });
 
+      if (seq !== loadSeqRef.current) return;
+
       if (!ordersError && Array.isArray(allOpenOrders)) {
         const countsMap = {};
-        pairs.forEach((p) => {
-          countsMap[p] = 0;
+        activePairsList.forEach((p) => {
+          countsMap[normalizePair(p)] = 0;
         });
         allOpenOrders.forEach((o) => {
           const isOpen =
-            String(o.status || 'OPEN').toUpperCase() === 'OPEN' && getOrderQty(o) > 0;
-          if (isOpen && o.pair) {
-            countsMap[o.pair] = (countsMap[o.pair] || 0) + 1;
+            String(o.status || 'OPEN').trim().toUpperCase() === 'OPEN' &&
+            getOrderQty(o) > 0;
+          const ordPairNorm = normalizePair(o.pair);
+          if (isOpen && ordPairNorm) {
+            countsMap[ordPairNorm] = (countsMap[ordPairNorm] || 0) + 1;
           }
         });
-        setAllPairsOrdersCount(countsMap);
+        const formattedCounts = {};
+        activePairsList.forEach((p) => {
+          formattedCounts[p] = countsMap[normalizePair(p)] || 0;
+        });
+        setAllPairsOrdersCount(formattedCounts);
 
-        const pairFiltered = allOpenOrders.filter(
-          (o) => String(o.pair || pairs[0] || INITIAL_PAIRS[0]) === selectedPair
-        );
-        setOrders(pairFiltered);
+        const latestPairNorm = normalizePair(selectedPairRef.current);
+        if (latestPairNorm === requestedPairNorm) {
+          const pairFiltered = allOpenOrders.filter((o) => {
+            const isOpen =
+              String(o.status || 'OPEN').trim().toUpperCase() === 'OPEN' &&
+              getOrderQty(o) > 0;
+            return isOpen && normalizePair(o.pair) === latestPairNorm;
+          });
+          setOrders(pairFiltered);
+        }
       } else {
         setOrders([]);
         setAllPairsOrdersCount({});
@@ -1471,6 +1512,8 @@ export default function App() {
           .order('created_at', { ascending: false })
           .limit(1)
           .maybeSingle();
+
+        if (seq !== loadSeqRef.current) return;
 
         setKycRecord(latestKyc || null);
         if (latestKyc?.full_name) setKycFullName(latestKyc.full_name);
@@ -1492,6 +1535,7 @@ export default function App() {
           .select('*')
           .eq('user_id', session.user.id)
           .order('created_at', { ascending: false });
+        if (seq !== loadSeqRef.current) return;
         setUserDeposits(Array.isArray(myDepRows) ? myDepRows : []);
 
         try {
@@ -1500,6 +1544,7 @@ export default function App() {
             .select('*')
             .eq('user_id', session.user.id)
             .order('created_at', { ascending: false });
+          if (seq !== loadSeqRef.current) return;
           setUserWithdrawals(Array.isArray(myWdRows) ? myWdRows : []);
         } catch {
           setUserWithdrawals([]);
@@ -1509,6 +1554,7 @@ export default function App() {
           session.user.id,
           session.user.email
         );
+        if (seq !== loadSeqRef.current) return;
 
         const rawUserDisputes = rawDispMap[session.user.id] || 0;
         const adjUserDisputes = Number(warningAdjByUserId[session.user.id] || 0);
@@ -1573,6 +1619,8 @@ export default function App() {
           .or(`buyer_id.eq.${session.user.id},seller_id.eq.${session.user.id}`)
           .order('created_at', { ascending: false });
 
+        if (seq !== loadSeqRef.current) return;
+
         if (notifyOnChange && Array.isArray(matchedTrades)) {
           matchedTrades.forEach((row) => showLiveTradeAlert(row, session.user.id));
         }
@@ -1584,6 +1632,8 @@ export default function App() {
             `user_id.eq.${session.user.id},creator_id.eq.${session.user.id},buyer_id.eq.${session.user.id},seller_id.eq.${session.user.id}`
           )
           .order('created_at', { ascending: false });
+
+        if (seq !== loadSeqRef.current) return;
 
         const combinedList = [];
         if (Array.isArray(matchedTrades)) {
@@ -1622,6 +1672,7 @@ export default function App() {
             .select('*')
             .order('created_at', { ascending: false });
 
+          if (seq !== loadSeqRef.current) return;
           setPendingDeposits(Array.isArray(depRows) ? depRows : []);
 
           const { data: tradesAll } = await supabase
@@ -1629,6 +1680,7 @@ export default function App() {
             .select('*')
             .order('created_at', { ascending: false });
 
+          if (seq !== loadSeqRef.current) return;
           setAllTradesAdmin(Array.isArray(tradesAll) ? tradesAll : []);
 
           const { data: kycAll } = await supabase
@@ -1636,6 +1688,7 @@ export default function App() {
             .select('*')
             .order('created_at', { ascending: false });
 
+          if (seq !== loadSeqRef.current) return;
           setKycSubmissionsAdmin(Array.isArray(kycAll) ? kycAll : []);
 
           try {
@@ -1643,6 +1696,7 @@ export default function App() {
               .from('withdrawals')
               .select('*')
               .order('created_at', { ascending: false });
+            if (seq !== loadSeqRef.current) return;
             setWithdrawalsAdmin(Array.isArray(wdRows) ? wdRows : []);
           } catch {
             setWithdrawalsAdmin([]);
@@ -1686,12 +1740,14 @@ export default function App() {
         setUsersList([]);
       }
     } catch (err) {
-      setStatusBanner({
-        type: 'error',
-        text: err?.message || 'Unable to load data from Supabase.',
-      });
+      if (seq === loadSeqRef.current) {
+        setStatusBanner({
+          type: 'error',
+          text: err?.message || 'Unable to load data from Supabase.',
+        });
+      }
     } finally {
-      if (!notifyOnChange) {
+      if (!notifyOnChange && seq === loadSeqRef.current) {
         setLoadingData(false);
       }
     }
@@ -3458,8 +3514,12 @@ export default function App() {
   }
 
   const baseCoin = selectedPair.split('/')[0] || 'COIN';
+  const selectedPairNorm = normalizePair(selectedPair);
   const visibleOpenOrders = orders.filter(
-    (ord) => String(ord.status || 'OPEN').toUpperCase() === 'OPEN' && getOrderQty(ord) > 0
+    (ord) =>
+      String(ord.status || 'OPEN').trim().toUpperCase() === 'OPEN' &&
+      getOrderQty(ord) > 0 &&
+      normalizePair(ord.pair) === selectedPairNorm
   );
 
   const feeSummaryLabel =
@@ -4084,17 +4144,23 @@ export default function App() {
               <div style={styles.pairRow}>
                 {pairs.map((pair) => {
                   const pCount = allPairsOrdersCount[pair] ?? 0;
+                  const isSelected = normalizePair(selectedPair) === normalizePair(pair);
                   return (
                     <button
                       key={pair}
                       type="button"
                       onClick={() => {
+                        loadSeqRef.current += 1;
+                        selectedPairRef.current = pair;
                         setSelectedPair(pair);
                         setSelectedOrderToTake(null);
+                        setOrders((prev) =>
+                          prev.filter((o) => normalizePair(o.pair) === normalizePair(pair))
+                        );
                       }}
                       style={{
                         ...styles.pairChip,
-                        ...(selectedPair === pair ? styles.pairChipActive : {}),
+                        ...(isSelected ? styles.pairChipActive : {}),
                       }}
                     >
                       {pair} {pCount > 0 ? `(${pCount})` : ''}
