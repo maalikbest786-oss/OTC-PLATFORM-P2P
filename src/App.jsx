@@ -10,8 +10,8 @@ const DEPOSIT_ADDRESS = '0xD54f0CA87eCf1bd87aF4A26551dd88fB1c130f7D';
 const ADMIN_EMAIL = 'wellwisher1413@gmail.com';
 const EMAIL_FUNCTION_NAME = 'send-p2p-notification';
 const APK_DOWNLOAD_HREF =
-  'https://github.com/maalikbest786-oss/OTC-PLATFORM-P2P/releases/download/v1.0.0/otc-trading.apk';
-const APK_DOWNLOAD_FILENAME = 'OTC-Trading.apk';
+  'https://github.com/maalikbest786-oss/OTC-PLATFORM-P2P/releases/download/v1.0.1/otc-trading.apk';
+const APK_DOWNLOAD_FILENAME = 'otc-trading.apk';
 
 const TWO_HOURS_MS = 2 * 60 * 60 * 1000;
 const MAX_DISPUTES_BEFORE_SUSPEND = 3;
