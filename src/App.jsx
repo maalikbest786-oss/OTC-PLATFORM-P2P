@@ -408,6 +408,7 @@ export default function App() {
   const loadSeqRef = useRef(0);
   const selectedPairRef = useRef(selectedPair);
   const pairsRef = useRef(pairs);
+  const ordersRef = useRef([]);
 
   const [feeType, setFeeType] = useState(() => {
     try {
@@ -547,6 +548,10 @@ export default function App() {
   useEffect(() => {
     pairsRef.current = pairs;
   }, [pairs]);
+
+  useEffect(() => {
+    ordersRef.current = orders;
+  }, [orders]);
 
   const isAdmin =
     Boolean(session?.user?.email) &&
@@ -975,7 +980,7 @@ export default function App() {
 
   useEffect(() => {
     loadExchangeData({ notifyOnChange: false });
-  }, [session?.user?.id, session?.user?.email, selectedPair, pairs]);
+  }, [session?.user?.id, session?.user?.email, selectedPair]);
 
   useEffect(() => {
     if (!session?.user?.id) return;
@@ -997,7 +1002,7 @@ export default function App() {
 
     const pollTimer = setInterval(() => {
       loadExchangeData({ notifyOnChange: true });
-    }, 4000);
+    }, 5000);
 
     return () => {
       clearInterval(pollTimer);
@@ -1364,22 +1369,38 @@ export default function App() {
     );
     const activePairsList = pairsRef.current;
 
-    if (!notifyOnChange) {
+    if (!notifyOnChange && ordersRef.current.length === 0) {
       setLoadingData(true);
     }
+
     try {
+      const [kycRes, usersRes, tradesStatsRes, ordersRes] = await Promise.all([
+        supabase
+          .from('kyc_verifications')
+          .select('user_id, full_name, status, created_at')
+          .order('created_at', { ascending: false }),
+        supabase
+          .from('app_users')
+          .select('*')
+          .order('created_at', { ascending: false }),
+        supabase
+          .from('trades')
+          .select('id, buyer_id, seller_id, status, buyer_confirmed, dispute_against_user_id'),
+        supabase
+          .from('orders')
+          .select('*')
+          .eq('status', 'OPEN')
+          .order('created_at', { ascending: false }),
+      ]);
+
+      if (seq !== loadSeqRef.current) return;
+
       const kycMap = {};
       const usersMap = {};
       const rawDispMap = {};
       const statsMap = {};
 
-      const { data: approvedKycRows } = await supabase
-        .from('kyc_verifications')
-        .select('user_id, full_name, status, created_at')
-        .order('created_at', { ascending: false });
-
-      if (seq !== loadSeqRef.current) return;
-
+      const approvedKycRows = kycRes?.data;
       if (Array.isArray(approvedKycRows)) {
         approvedKycRows.forEach((row) => {
           if (row.user_id && row.full_name && !kycMap[row.user_id]) {
@@ -1388,13 +1409,7 @@ export default function App() {
         });
       }
 
-      const { data: publicUsersRows } = await supabase
-        .from('app_users')
-        .select('*')
-        .order('created_at', { ascending: false });
-
-      if (seq !== loadSeqRef.current) return;
-
+      const publicUsersRows = usersRes?.data;
       if (Array.isArray(publicUsersRows)) {
         publicUsersRows.forEach((row) => {
           if (row.id && row.name) {
@@ -1403,12 +1418,7 @@ export default function App() {
         });
       }
 
-      const { data: allTradesForStats } = await supabase
-        .from('trades')
-        .select('id, buyer_id, seller_id, status, buyer_confirmed, dispute_against_user_id');
-
-      if (seq !== loadSeqRef.current) return;
-
+      const allTradesForStats = tradesStatsRes?.data;
       if (Array.isArray(allTradesForStats)) {
         const ensureStats = (uid) => {
           if (!uid) return null;
@@ -1458,12 +1468,8 @@ export default function App() {
       setRawDisputeCountById(rawDispMap);
       setUserStatsById(statsMap);
 
-      const { data: allOpenOrders, error: ordersError } = await supabase
-        .from('orders')
-        .select('*')
-        .order('created_at', { ascending: false });
-
-      if (seq !== loadSeqRef.current) return;
+      const allOpenOrders = ordersRes?.data;
+      const ordersError = ordersRes?.error;
 
       if (!ordersError && Array.isArray(allOpenOrders)) {
         const countsMap = {};
@@ -1500,21 +1506,49 @@ export default function App() {
         setAllPairsOrdersCount({});
       }
 
+      setLoadingData(false);
+
       if (session?.user?.id) {
         const isCurrentAdmin =
           Boolean(session?.user?.email) &&
           session.user.email.trim().toLowerCase() === ADMIN_EMAIL.toLowerCase();
 
-        const { data: latestKyc } = await supabase
-          .from('kyc_verifications')
-          .select('*')
-          .eq('user_id', session.user.id)
-          .order('created_at', { ascending: false })
-          .limit(1)
-          .maybeSingle();
+        const [latestKycRes, myDepRes, myWdRes, matchedTradesRes, userOrdersRes] =
+          await Promise.all([
+            supabase
+              .from('kyc_verifications')
+              .select('*')
+              .eq('user_id', session.user.id)
+              .order('created_at', { ascending: false })
+              .limit(1)
+              .maybeSingle(),
+            supabase
+              .from('deposits')
+              .select('*')
+              .eq('user_id', session.user.id)
+              .order('created_at', { ascending: false }),
+            supabase
+              .from('withdrawals')
+              .select('*')
+              .eq('user_id', session.user.id)
+              .order('created_at', { ascending: false }),
+            supabase
+              .from('trades')
+              .select('*')
+              .or(`buyer_id.eq.${session.user.id},seller_id.eq.${session.user.id}`)
+              .order('created_at', { ascending: false }),
+            supabase
+              .from('orders')
+              .select('*')
+              .or(
+                `user_id.eq.${session.user.id},creator_id.eq.${session.user.id},buyer_id.eq.${session.user.id},seller_id.eq.${session.user.id}`
+              )
+              .order('created_at', { ascending: false }),
+          ]);
 
         if (seq !== loadSeqRef.current) return;
 
+        const latestKyc = latestKycRes?.data;
         setKycRecord(latestKyc || null);
         if (latestKyc?.full_name) setKycFullName(latestKyc.full_name);
         if (latestKyc?.id_number) setKycIdNumber(latestKyc.id_number);
@@ -1530,25 +1564,8 @@ export default function App() {
           setShowKycPopup(true);
         }
 
-        const { data: myDepRows } = await supabase
-          .from('deposits')
-          .select('*')
-          .eq('user_id', session.user.id)
-          .order('created_at', { ascending: false });
-        if (seq !== loadSeqRef.current) return;
-        setUserDeposits(Array.isArray(myDepRows) ? myDepRows : []);
-
-        try {
-          const { data: myWdRows } = await supabase
-            .from('withdrawals')
-            .select('*')
-            .eq('user_id', session.user.id)
-            .order('created_at', { ascending: false });
-          if (seq !== loadSeqRef.current) return;
-          setUserWithdrawals(Array.isArray(myWdRows) ? myWdRows : []);
-        } catch {
-          setUserWithdrawals([]);
-        }
+        setUserDeposits(Array.isArray(myDepRes?.data) ? myDepRes.data : []);
+        setUserWithdrawals(Array.isArray(myWdRes?.data) ? myWdRes.data : []);
 
         const userProfile = await fetchUserBalanceRecord(
           session.user.id,
@@ -1613,27 +1630,12 @@ export default function App() {
           );
         }
 
-        const { data: matchedTrades } = await supabase
-          .from('trades')
-          .select('*')
-          .or(`buyer_id.eq.${session.user.id},seller_id.eq.${session.user.id}`)
-          .order('created_at', { ascending: false });
-
-        if (seq !== loadSeqRef.current) return;
+        const matchedTrades = matchedTradesRes?.data;
+        const userOrders = userOrdersRes?.data;
 
         if (notifyOnChange && Array.isArray(matchedTrades)) {
           matchedTrades.forEach((row) => showLiveTradeAlert(row, session.user.id));
         }
-
-        const { data: userOrders } = await supabase
-          .from('orders')
-          .select('*')
-          .or(
-            `user_id.eq.${session.user.id},creator_id.eq.${session.user.id},buyer_id.eq.${session.user.id},seller_id.eq.${session.user.id}`
-          )
-          .order('created_at', { ascending: false });
-
-        if (seq !== loadSeqRef.current) return;
 
         const combinedList = [];
         if (Array.isArray(matchedTrades)) {
@@ -1667,40 +1669,22 @@ export default function App() {
         setSellerDisputeHashInputs((prev) => ({ ...nextSellerDisputeHashes, ...prev }));
 
         if (isCurrentAdmin) {
-          const { data: depRows } = await supabase
-            .from('deposits')
-            .select('*')
-            .order('created_at', { ascending: false });
-
-          if (seq !== loadSeqRef.current) return;
-          setPendingDeposits(Array.isArray(depRows) ? depRows : []);
-
-          const { data: tradesAll } = await supabase
-            .from('trades')
-            .select('*')
-            .order('created_at', { ascending: false });
-
-          if (seq !== loadSeqRef.current) return;
-          setAllTradesAdmin(Array.isArray(tradesAll) ? tradesAll : []);
-
-          const { data: kycAll } = await supabase
-            .from('kyc_verifications')
-            .select('*')
-            .order('created_at', { ascending: false });
-
-          if (seq !== loadSeqRef.current) return;
-          setKycSubmissionsAdmin(Array.isArray(kycAll) ? kycAll : []);
-
-          try {
-            const { data: wdRows } = await supabase
-              .from('withdrawals')
+          const [depRes, tradesAllRes, kycAllRes, wdRes] = await Promise.all([
+            supabase.from('deposits').select('*').order('created_at', { ascending: false }),
+            supabase.from('trades').select('*').order('created_at', { ascending: false }),
+            supabase
+              .from('kyc_verifications')
               .select('*')
-              .order('created_at', { ascending: false });
-            if (seq !== loadSeqRef.current) return;
-            setWithdrawalsAdmin(Array.isArray(wdRows) ? wdRows : []);
-          } catch {
-            setWithdrawalsAdmin([]);
-          }
+              .order('created_at', { ascending: false }),
+            supabase.from('withdrawals').select('*').order('created_at', { ascending: false }),
+          ]);
+
+          if (seq !== loadSeqRef.current) return;
+
+          setPendingDeposits(Array.isArray(depRes?.data) ? depRes.data : []);
+          setAllTradesAdmin(Array.isArray(tradesAllRes?.data) ? tradesAllRes.data : []);
+          setKycSubmissionsAdmin(Array.isArray(kycAllRes?.data) ? kycAllRes.data : []);
+          setWithdrawalsAdmin(Array.isArray(wdRes?.data) ? wdRes.data : []);
 
           if (Array.isArray(publicUsersRows)) {
             setUsersList(publicUsersRows);
@@ -1747,7 +1731,7 @@ export default function App() {
         });
       }
     } finally {
-      if (!notifyOnChange && seq === loadSeqRef.current) {
+      if (seq === loadSeqRef.current) {
         setLoadingData(false);
       }
     }
@@ -4179,7 +4163,7 @@ export default function App() {
                 <span style={styles.badge}>{visibleOpenOrders.length} open</span>
               </div>
 
-              {loadingData ? (
+              {loadingData && visibleOpenOrders.length === 0 ? (
                 <p style={styles.mutedText}>Loading orders...</p>
               ) : visibleOpenOrders.length === 0 ? (
                 <div style={styles.emptyState}>
